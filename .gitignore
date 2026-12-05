@@ -11,6 +11,9 @@ venv/
 # Dados locais do usuário (gerados em runtime)
 panel_data.json
 
+# Anotações pessoais do calendário (não versionar)
+.anotacoes/
+
 # Sistema / editor
 .DS_Store
 *.swp

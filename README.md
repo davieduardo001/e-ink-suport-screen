@@ -75,21 +75,47 @@ O sistema hospedeiro precisa de ferramentas para gerar a imagem e se comunicar c
 python3 dashboard.py
 ```
 
-O terminal mostra um painel de controle com o status, horário da última atualização e contagem de envios. As teclas são lidas de forma não bloqueante (`termios` + `select`):
+O terminal mostra um painel de controle com o status, horário da última atualização, contagem de envios, a tela ativa e um **resumo esquemático em ASCII** do layout que está no Kindle (cards nomeados, calendário e dia atual). O resumo muda junto com a tela e com a orientação. As teclas são lidas de forma não bloqueante (`termios` + `select`):
 
 | Tecla | Ação |
 |-------|------|
 | `P`   | Pausar / retomar as atualizações (congela a tela atual do Kindle) |
 | `R`   | Atualizar agora, sob demanda (reinicia a contagem do intervalo) |
 | `J`   | Rotacionar a tela do Kindle (cicla 4 orientações) |
+| `<` / `>` | Trocar de tela: **Home** (dashboard) ↔ **Calendar** (calendário do mês) |
+| `[` / `]` | No **Calendar**: mês anterior / próximo mês |
+| `T`   | No **Calendar**: voltar ao mês atual |
 | `Q`   | Sair do programa de forma limpa |
 
 A tecla `J` cicla entre: **horizontal direita** (padrão), **em pé (retrato)**, **horizontal esquerda (invertida)** e **cabeça para baixo**. A escolha fica salva no `panel_data.json` e é respeitada pelo modo `--once`/cron. No modo retrato o layout se adapta (cards empilhados e sem títulos, para caber melhor).
+
+As teclas `<` e `>` alternam entre a **Home** (relógio, clima, frase, uso do OpenCode e player) e o **Calendar**, que mostra o mês em grade, com o dia de hoje destacado (quando o mês é o atual) e a hora pequena no topo. A tela ativa também fica salva no `panel_data.json`. As teclas `,` e `.` funcionam como atalhos alternativos.
+
+No **Calendar**, use `[` / `]` para trocar de mês e `T` para voltar ao mês atual. O mês visualizado fica salvo no `panel_data.json` e, no terminal, aparece um bloco **ANOTAÇÕES** com o detalhe das datas marcadas. Esse detalhe é **só no PC** — no Kindle a anotação é apenas um ponto abaixo do dia (veja [4.2](#-42-anotações-do-calendário)).
 
 Opções úteis:
 
 ```bash
 python3 dashboard.py --interval 120   # atualiza a cada 2 minutos
+```
+
+### Atalho no shell (opcional)
+
+Para não digitar o caminho do projeto toda vez, adicione ao seu `~/.bashrc`:
+
+```bash
+# Kindle Dashboard — atalho para iniciar o painel
+kindle-dash() {
+    ( cd "/caminho/para/e-ink-suport-screen" && python3 dashboard.py "$@" )
+}
+```
+
+Depois de reabrir o terminal (ou rodar `source ~/.bashrc`):
+
+```bash
+kindle-dash              # inicia o loop com TUI
+kindle-dash --once       # uma única atualização
+kindle-dash --interval 120
 ```
 
 ### Modo 2 — Atualização única (para cron)
@@ -126,6 +152,7 @@ O script roda no PC e executa, a cada ciclo:
    - Dois layouts em tons de cinza (`modo L`), conforme a orientação:
      - **Horizontal (800×600)**: cards em duas colunas — relógio, clima, *Phrase of the Day*, uso do OpenCode e player.
      - **Retrato (600×800)**: cards empilhados e **sem títulos** (economiza espaço), com a barra de uso sempre abaixo do label.
+   - **Tela de calendário**: grade do mês visualizado em 6 semanas (segunda a domingo), com o dia de hoje invertido (fundo preto/número branco) quando o mês é o atual, uma **bolinha** abaixo dos dias que têm anotação e hora pequena no card do topo. Também tem versão horizontal e retrato, seguindo a mesma moldura, fontes e cards do dashboard.
    - Fonte única **JetBrains Mono** (variável, pesos 100–800) em todo o painel — relógio, temperatura, labels e texto. Licença OFL, commitada em `assets/fonts/`.
    - Clima compacto: temperatura em destaque + condição + umidade.
    - Barra de uso do OpenCode: 10 quadradinhos por métrica, gradiente quantizado em 4 tons de cinza.
@@ -145,6 +172,8 @@ Criado automaticamente na primeira execução, na pasta do projeto:
   "lat": -15.7798,
   "lon": -47.9331,
   "orientation": "landscape_right",
+  "screen": "home",
+  "calendar_month": "",
   "opencode": [
     {"label": "5-hour window", "percent": 83},
     {"label": "Weekly", "percent": 33},
@@ -155,9 +184,48 @@ Criado automaticamente na primeira execução, na pasta do projeto:
 
 - **`lat`/`lon`**: coordenadas do clima. Detectadas pelo IP na primeira execução — edite para a sua cidade se a detecção errar.
 - **`orientation`**: orientação atual da tela (`landscape_right`, `portrait`, `landscape_left` ou `portrait_flip`). Alterada pela tecla `J`.
+- **`screen`**: tela ativa (`home` ou `calendar`). Alterada pelas teclas `<`/`>`. O modo `--once`/cron respeita essa escolha.
+- **`calendar_month`**: mês visualizado no calendário (`"2026-12"`). Alterado pelas teclas `[`/`]`; vazio significa “mês atual”. O modo `--once`/cron respeita essa escolha.
 - **`opencode`**: **apenas fallback** — por padrão o painel busca os valores ao vivo do serviço local do OpenCode (`opencode api`). Se o serviço não estiver rodando, estes valores manuais são usados.
 - **`phrases`** (opcional): lista de frases para o bloco *Phrase of the Day*, rotacionadas por dia. Sem ela, usa uma lista embutida no script. Formato: `[{"text": "...", "author": "..."}]` ou apenas strings.
 - **`art_cache`** (gerenciado automaticamente): cache das fotos de canal/thumbnails do YouTube (até 50 entradas). Pode apagar para forçar nova busca.
+
+## 📝 4.2 Anotações do calendário
+
+As anotações são arquivos Markdown, **um por mês**, em `.anotacoes/`:
+
+```text
+.anotacoes/
+├── 2026-12.md
+└── 2027-01.md
+```
+
+Formato do arquivo (ex.: `.anotacoes/2026-12.md`):
+
+```markdown
+# Dezembro 2026
+
+- 26: Grande Dia
+- 26/12: Outra anotação no mesmo dia
+- 2026-12-26: Também vale
+## 26/12/2026 — E esta forma com título
+```
+
+- Separadores aceitos: `:`, `-`, `—` ou `|`.
+- Várias linhas no mesmo dia viram várias anotações.
+- Linhas sem data (títulos, texto solto) são ignoradas.
+- Se a data trouxer mês/ano e não bater com o arquivo, a linha é ignorada.
+
+No Kindle, cada data anotada recebe uma **bolinha** abaixo do número. O texto aparece apenas no terminal, na tela **Calendar**, no bloco **ANOTAÇÕES — Mês Ano**. Para navegar, use `[` / `]` e `T`.
+
+> A pasta `.anotacoes/` fica no `.gitignore` (são seus dados pessoais). O repositório versiona apenas `.anotacoes-exemplo/`, com o modelo e as instruções.
+
+Para começar:
+
+```bash
+mkdir -p .anotacoes
+cp .anotacoes-exemplo/2026-12.md .anotacoes/2026-12.md
+```
 
 ## 🔙 5. Como Voltar o Kindle ao Normal
 

@@ -11,6 +11,9 @@ Controles da TUI (exclusivos de Linux/macOS, via termios):
   [P] Pausar / Retomar atualizações
   [R] Atualizar agora (sob demanda)
   [J] Rotacionar a tela do Kindle (4 modos)
+  [<] [>] Alternar entre Home e Calendar
+  "[", "]" Mês anterior / próximo (no Calendar)
+  [T] Voltar ao mês atual (no Calendar)
   [Q] Sair do programa
 
 Nota: use OU o loop com TUI OU o cron com --once. Nunca os dois ao mesmo
@@ -18,12 +21,14 @@ tempo, para não gerar transferências SSH/SCP concorrentes.
 """
 
 import argparse
+import calendar
 import datetime
 import json
 import math
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import termios
@@ -64,10 +69,21 @@ ORIENTATION_ROTATION = {
     "portrait_flip": 180,
 }
 
+# Telas: a home é o dashboard atual; a segunda é o calendário do mês.
+SCREENS = ["home", "calendar"]
+SCREEN_LABELS = {
+    "home": "Home",
+    "calendar": "Calendar",
+}
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Fonte única: JetBrains Mono (OFL, variável wght 100–800)
 FONT_TEXT = os.path.join(BASE_DIR, "assets", "fonts", "JetBrainsMono[wght].ttf")
 DATA_FILE = os.path.join(BASE_DIR, "panel_data.json")
+# Anotações do calendário: um Markdown por mês (YYYY-MM.md). A pasta real é
+# ignorada pelo git; a versão versionada fica em .anotacoes-exemplo/.
+NOTES_DIR = os.path.join(BASE_DIR, ".anotacoes")
+NOTES_EXAMPLE_DIR = os.path.join(BASE_DIR, ".anotacoes-exemplo")
 
 # Datas em inglês sem depender do locale do sistema
 WEEKDAYS = [
@@ -78,6 +94,7 @@ MONTHS = [
     "", "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
 ]
+WEEKDAY_ABBR = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
 
 # Emojis/símbolos que a fonte não tem glifo — virariam quadradinhos no e-ink
 EMOJI_RE = re.compile(
@@ -101,6 +118,8 @@ def default_panel_data():
         "lat": None,
         "lon": None,
         "orientation": "landscape_right",
+        "screen": "home",
+        "calendar_month": "",
         "art_cache": {},
         "opencode": [
             {"label": "5-hour window", "percent": 83},
@@ -153,6 +172,121 @@ def cycle_orientation():
     data["orientation"] = nxt
     save_panel_data(data)
     return nxt
+
+
+def get_screen(data=None):
+    """Retorna a tela salva (ou 'home', se inválida)."""
+    data = data if data is not None else load_panel_data()
+    screen = data.get("screen")
+    return screen if screen in SCREENS else SCREENS[0]
+
+
+def screen_label(screen):
+    return SCREEN_LABELS.get(screen, screen)
+
+
+def cycle_screen(step=1):
+    """Avança/volta uma tela no ciclo Home ↔ Calendar e persiste no JSON."""
+    data = load_panel_data()
+    current = get_screen(data)
+    nxt = SCREENS[(SCREENS.index(current) + step) % len(SCREENS)]
+    data["screen"] = nxt
+    save_panel_data(data)
+    return nxt
+
+
+# --- Anotações do calendário (.anotacoes/YYYY-MM.md) ---
+
+# Linha com bullet ("- 26: ...") ou título ("## 26/12/2026 — ...")
+NOTE_ENTRY_RE = re.compile(r"^\s*(?:[-*+]\s+|#{1,6}\s+)(.+)$")
+# Formato brasileiro: 26, 26/12 ou 26/12/2026, seguido de separador.
+NOTE_BR_RE = re.compile(
+    r"^(\d{1,2})(?:/(\d{1,2}))?(?:/(\d{4}))?\s*[:\-–—|]\s*(.+)$"
+)
+# Formato ISO: 2026-12-26, seguido de separador.
+NOTE_ISO_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})\s*[:\-–—|]\s*(.+)$")
+
+
+def notes_file_path(year, month, example=False):
+    """Caminho do Markdown de anotações do mês (real ou de exemplo)."""
+    folder = NOTES_EXAMPLE_DIR if example else NOTES_DIR
+    return os.path.join(folder, f"{year:04d}-{month:02d}.md")
+
+
+def parse_note_line(line, year, month):
+    """Interpreta uma linha de anotação; retorna (dia, texto) ou None."""
+    entry = NOTE_ENTRY_RE.match(line)
+    if not entry:
+        return None
+    body = entry.group(1).strip()
+
+    iso = NOTE_ISO_RE.match(body)
+    if iso:
+        note_year, note_month = int(iso.group(1)), int(iso.group(2))
+        day, label = int(iso.group(3)), iso.group(4).strip()
+    else:
+        br = NOTE_BR_RE.match(body)
+        if not br:
+            return None
+        day = int(br.group(1))
+        note_month = int(br.group(2)) if br.group(2) else month
+        note_year = int(br.group(3)) if br.group(3) else year
+        label = br.group(4).strip()
+
+    if (note_year, note_month) != (year, month):
+        return None
+    if not (1 <= day <= 31) or not label:
+        return None
+    return day, label
+
+
+def load_month_notes(year, month):
+    """Lê .anotacoes/YYYY-MM.md e devolve {dia: [textos]}."""
+    notes = {}
+    path = notes_file_path(year, month)
+    if not os.path.exists(path):
+        return notes
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                parsed = parse_note_line(line, year, month)
+                if parsed:
+                    day, label = parsed
+                    notes.setdefault(day, []).append(label)
+    except OSError:
+        return {}
+    return notes
+
+
+def get_calendar_month(data=None):
+    """Retorna (ano, mês) visualizados no calendário; padrão: mês atual."""
+    data = data if data is not None else load_panel_data()
+    raw = data.get("calendar_month")
+    if isinstance(raw, str):
+        match = re.match(r"^(\d{4})-(\d{2})$", raw)
+        if match:
+            year, month = int(match.group(1)), int(match.group(2))
+            if 1 <= month <= 12:
+                return year, month
+    today = datetime.date.today()
+    return today.year, today.month
+
+
+def set_calendar_month(year, month):
+    """Persiste o mês visualizado, normalizando meses fora de 1..12."""
+    index = int(year) * 12 + (int(month) - 1)
+    year, month = divmod(index, 12)
+    month += 1
+    data = load_panel_data()
+    data["calendar_month"] = f"{year:04d}-{month:02d}"
+    save_panel_data(data)
+    return year, month
+
+
+def step_calendar_month(step):
+    """Avança/volta o mês visualizado e persiste no JSON."""
+    year, month = get_calendar_month()
+    return set_calendar_month(year, month + step)
 
 
 def detect_location():
@@ -489,6 +623,48 @@ def truncate_line(draw, text, font, max_width):
     return text if text else "…"
 
 
+def text_ink_box(draw, text, font):
+    """Bounding box da tinta real do texto (independente das métricas do anchor)."""
+    return draw.textbbox((0, 0), text, font=font)
+
+
+def draw_text_vcenter(draw, x, cy, text, font, fill=0):
+    """Desenha texto à esquerda centralizando a tinta real no eixo vertical cy."""
+    box = text_ink_box(draw, text, font)
+    draw.text((x, cy - (box[1] + box[3]) / 2), text, font=font, fill=fill)
+
+
+def draw_text_vcenter_right(draw, right, cy, text, font, fill=0):
+    """Desenha texto à direita centralizando a tinta real no eixo vertical cy."""
+    box = text_ink_box(draw, text, font)
+    width = box[2] - box[0]
+    draw.text((right - width - box[0], cy - (box[1] + box[3]) / 2),
+              text, font=font, fill=fill)
+
+
+def draw_text_center_ink(draw, cx, cy, text, font, fill=0):
+    """Centraliza a tinta real do texto nos dois eixos em (cx, cy)."""
+    box = text_ink_box(draw, text, font)
+    width = box[2] - box[0]
+    height = box[3] - box[1]
+    draw.text((cx - width / 2 - box[0], cy - height / 2 - box[1]),
+              text, font=font, fill=fill)
+
+
+def draw_lines_vcenter(draw, x, cy, lines, gap=12):
+    """Desenha várias linhas centralizando o bloco inteiro no eixo cy."""
+    metrics = []
+    for text, font in lines:
+        box = text_ink_box(draw, text, font)
+        metrics.append((text, font, box[1], box[3]))
+    total = sum(bottom - top for _, _, top, bottom in metrics)
+    total += gap * max(0, len(metrics) - 1)
+    cursor = cy - total / 2
+    for text, font, top, bottom in metrics:
+        draw.text((x, cursor - top), text, font=font, fill=0)
+        cursor += (bottom - top) + gap
+
+
 # --- Ícones desenhados (primitives 1-bit) ---
 
 def draw_music_note(d, cx, cy, s=20):
@@ -549,9 +725,15 @@ def draw_cover(img, draw, art_url, box):
 
 
 def create_dashboard():
-    """Gera a imagem do painel conforme a orientação salva e grava em TEMP_IMG."""
+    """Gera a imagem da tela/orientação salvas e grava em TEMP_IMG."""
     data = load_panel_data()
-    if get_orientation(data) in ("portrait", "portrait_flip"):
+    portrait = get_orientation(data) in ("portrait", "portrait_flip")
+    if get_screen(data) == "calendar":
+        if portrait:
+            create_calendar_portrait(data)
+        else:
+            create_calendar_landscape(data)
+    elif portrait:
         create_portrait_dashboard(data)
     else:
         create_landscape_dashboard(data)
@@ -590,10 +772,14 @@ def create_landscape_dashboard(data):
     card(draw, (24, 234, 420, 386))
     weather = get_weather(data)
     if weather:
-        draw.text((44, 300), f"{weather['temp']}°C", font=f_temp, fill=0, anchor="lm")
-        cond = WMO_CONDITIONS.get(weather["code"], "—")
-        draw.text((252, 282), cond, font=f_label, fill=0)
-        draw.text((252, 314), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
+        # Temperatura e bloco de condição/umidade compartilham o mesmo eixo
+        # óptico (centro do card), corrigindo a sensação de temperatura "alta".
+        mid_y = (234 + 386) / 2
+        draw_text_vcenter(draw, 44, mid_y, f"{weather['temp']}°C", f_temp)
+        draw_lines_vcenter(draw, 252, mid_y, [
+            (WMO_CONDITIONS.get(weather["code"], "—"), f_label),
+            (f"Humidity: {weather['humidity']}%", f_reg),
+        ], gap=12)
     else:
         draw.text((44, 268), "Weather unavailable", font=f_bold, fill=0)
         draw.text((44, 304), "(no location — set lat/lon in panel_data.json)",
@@ -654,7 +840,7 @@ def create_landscape_dashboard(data):
     elif media and media.get("error"):
         draw.text((600, 460), "No player", font=f_reg, fill=0)
     else:
-        draw.text((600, 460), "Nothing playing", font=f_reg, fill=0)
+        draw.text((600, 460), "No Music", font=f_reg, fill=0)
 
     img.save(TEMP_IMG)
 
@@ -751,7 +937,132 @@ def create_portrait_dashboard(data):
     elif media and media.get("error"):
         draw.text((192, 650), "No player", font=f_reg, fill=0)
     else:
-        draw.text((192, 650), "Nothing playing", font=f_reg, fill=0)
+        draw.text((192, 650), "No Music", font=f_reg, fill=0)
+
+    img.save(TEMP_IMG)
+
+
+# ============================================================
+# Tela de calendário
+# ============================================================
+
+def draw_calendar_header(draw, box, now, f_label, f_time):
+    """Card do topo: label da tela à esquerda e hora pequena à direita."""
+    x0, y0, x1, y1 = box
+    cy = (y0 + y1) / 2
+    draw_text_vcenter(draw, x0 + 20, cy, "CALENDAR", f_label)
+    draw_text_vcenter_right(draw, x1 - 20, cy, now.strftime("%H:%M"), f_time)
+
+
+def draw_month_grid(draw, box, year, month, today, note_days,
+                    f_title, f_weekday, f_day):
+    """Mês/ano, cabeçalho dos dias e grade fixa de 6 semanas.
+
+    Destaca o dia de hoje (só quando o mês visualizado é o atual) e desenha
+    um ponto abaixo dos dias que têm anotação.
+    """
+    x0, y0, x1, y1 = box
+    pad_x = (x1 - x0) * 0.045
+    gx0, gx1 = x0 + pad_x, x1 - pad_x
+    col_w = (gx1 - gx0) / 7
+
+    draw_text_center_ink(draw, (x0 + x1) / 2, y0 + 44,
+                         f"{MONTHS[month]} {year}", f_title)
+
+    header_cy = y0 + 104
+    for i, name in enumerate(WEEKDAY_ABBR):
+        draw_text_center_ink(draw, gx0 + col_w * (i + 0.5), header_cy,
+                             name, f_weekday)
+
+    grid_top = y0 + 136
+    grid_bottom = y1 - 18
+    row_h = (grid_bottom - grid_top) / 6
+    is_current = (today.year == year and today.month == month)
+    weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(year, month)
+    for r in range(6):
+        for c in range(7):
+            day = weeks[r][c] if r < len(weeks) else 0
+            if not day:
+                continue
+            cx = gx0 + col_w * (c + 0.5)
+            cy = grid_top + row_h * (r + 0.5)
+            cell = min(col_w, row_h)
+            is_today = is_current and day == today.day
+            if is_today:
+                size = cell * 0.76
+                draw.rounded_rectangle(
+                    (cx - size / 2, cy - size / 2,
+                     cx + size / 2, cy + size / 2),
+                    radius=size * 0.24, fill=0,
+                )
+                draw_text_center_ink(draw, cx, cy, str(day), f_day, fill=255)
+            else:
+                draw_text_center_ink(draw, cx, cy, str(day), f_day)
+            if day in note_days:
+                # Ponto discreto abaixo do número; branco quando cai no
+                # quadrado preto do "hoje", para continuar visível.
+                dot_r = max(2, cell * 0.055)
+                dot_cy = cy + cell * 0.30
+                fill = 255 if is_today else 0
+                draw.ellipse(
+                    (cx - dot_r, dot_cy - dot_r,
+                     cx + dot_r, dot_cy + dot_r),
+                    fill=fill,
+                )
+
+
+def create_calendar_landscape(data):
+    """Calendário do mês em 800x600, com hora pequena no topo."""
+    img = Image.new("L", (WIDTH, HEIGHT), color=255)
+    draw = ImageDraw.Draw(img)
+    draw.fontmode = "1"
+
+    f_label = load_font(FONT_TEXT, 26, {"Weight": 700})
+    f_time = load_font(FONT_TEXT, 34, {"Weight": 800})
+    f_title = load_font(FONT_TEXT, 38, {"Weight": 700})
+    f_weekday = load_font(FONT_TEXT, 17, {"Weight": 700})
+    f_day = load_font(FONT_TEXT, 28, {"Weight": 600})
+
+    draw.rounded_rectangle((6, 6, WIDTH - 7, HEIGHT - 7), radius=26,
+                           outline=0, width=3)
+    now = datetime.datetime.now()
+    year, month = get_calendar_month(data)
+    notes = load_month_notes(year, month)
+
+    card(draw, (24, 24, 776, 108))
+    draw_calendar_header(draw, (24, 24, 776, 108), now, f_label, f_time)
+
+    card(draw, (24, 124, 776, 576))
+    draw_month_grid(draw, (24, 124, 776, 576), year, month, now.date(),
+                    set(notes), f_title, f_weekday, f_day)
+
+    img.save(TEMP_IMG)
+
+
+def create_calendar_portrait(data):
+    """Calendário do mês em 600x800, com hora pequena no topo."""
+    w, h = 600, 800
+    img = Image.new("L", (w, h), color=255)
+    draw = ImageDraw.Draw(img)
+    draw.fontmode = "1"
+
+    f_label = load_font(FONT_TEXT, 26, {"Weight": 700})
+    f_time = load_font(FONT_TEXT, 36, {"Weight": 800})
+    f_title = load_font(FONT_TEXT, 34, {"Weight": 700})
+    f_weekday = load_font(FONT_TEXT, 16, {"Weight": 700})
+    f_day = load_font(FONT_TEXT, 28, {"Weight": 600})
+
+    draw.rounded_rectangle((6, 6, w - 7, h - 7), radius=26, outline=0, width=3)
+    now = datetime.datetime.now()
+    year, month = get_calendar_month(data)
+    notes = load_month_notes(year, month)
+
+    card(draw, (24, 24, 576, 126))
+    draw_calendar_header(draw, (24, 24, 576, 126), now, f_label, f_time)
+
+    card(draw, (24, 142, 576, 776))
+    draw_month_grid(draw, (24, 142, 576, 776), year, month, now.date(),
+                    set(notes), f_title, f_weekday, f_day)
 
     img.save(TEMP_IMG)
 
@@ -826,26 +1137,257 @@ def get_key(timeout):
     return ""
 
 
+def _canvas_new(width, height):
+    return [[" "] * width for _ in range(height)]
+
+
+def _canvas_write(canvas, x, y, text):
+    if not canvas or not (0 <= y < len(canvas)):
+        return
+    row = canvas[y]
+    for i, ch in enumerate(text):
+        px = x + i
+        if 0 <= px < len(row):
+            row[px] = ch
+
+
+def _ascii_box(canvas, x0, y0, x1, y1, label=""):
+    """Desenha uma caixa ASCII e centraliza o rótulo dentro dela."""
+    if not canvas:
+        return
+    height, width = len(canvas), len(canvas[0])
+    x0 = max(0, min(width - 1, int(x0)))
+    x1 = max(0, min(width - 1, int(x1)))
+    y0 = max(0, min(height - 1, int(y0)))
+    y1 = max(0, min(height - 1, int(y1)))
+    if x0 > x1:
+        x0, x1 = x1, x0
+    if y0 > y1:
+        y0, y1 = y1, y0
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return
+
+    for x in range(x0 + 1, x1):
+        canvas[y0][x] = "-"
+        canvas[y1][x] = "-"
+    for y in range(y0 + 1, y1):
+        canvas[y][x0] = "|"
+        canvas[y][x1] = "|"
+    canvas[y0][x0] = canvas[y0][x1] = "+"
+    canvas[y1][x0] = canvas[y1][x1] = "+"
+
+    if label:
+        inner = x1 - x0 - 1
+        text = label if len(label) <= inner else label[:inner]
+        start = x0 + 1 + max(0, (inner - len(text)) // 2)
+        _canvas_write(canvas, start, y0 + 1, text)
+
+
+def _draw_home_summary(canvas, portrait):
+    """Esquema do dashboard com as mesmas proporções dos cards reais."""
+    height, width = len(canvas), len(canvas[0])
+    if width < 8 or height < 8:
+        _ascii_box(canvas, 0, 0, width - 1, height - 1, "HOME")
+        return
+
+    if not portrait:
+        split = max(3, int(width * 0.52))
+        lx0, lx1 = 0, min(width - 1, split)
+        rx0, rx1 = min(width - 1, split + 2), width - 1
+
+        top_h = max(3, int(height * 0.38))
+        mid_h = max(3, int(height * 0.26))
+        y = 0
+        y1 = min(height - 1, y + top_h - 1)
+        _ascii_box(canvas, lx0, y, lx1, y1, "CLOCK")
+        y = y1
+        y1 = min(height - 1, y + mid_h - 1)
+        _ascii_box(canvas, lx0, y, lx1, y1, "WEATHER")
+        _ascii_box(canvas, lx0, y1, lx1, height - 1, "PHRASE OF THE DAY")
+
+        right_h = max(3, int(height * 0.58))
+        _ascii_box(canvas, rx0, 0, rx1, min(height - 1, right_h - 1),
+                   "OPENCODE USAGE")
+        _ascii_box(canvas, rx0, min(height - 1, right_h - 1), rx1, height - 1,
+                   "NOW PLAYING")
+    else:
+        clock_h = max(3, int(height * 0.20))
+        _ascii_box(canvas, 0, 0, width - 1, min(height - 1, clock_h - 1),
+                   "CLOCK")
+
+        row_y = min(height - 1, clock_h + 1)
+        row_h = max(3, int(height * 0.20))
+        mid_x = max(3, int(width * 0.48))
+        _ascii_box(canvas, 0, row_y, min(width - 1, mid_x),
+                   min(height - 1, row_y + row_h - 1), "WEATHER")
+        _ascii_box(canvas, min(width - 1, mid_x + 2), row_y, width - 1,
+                   min(height - 1, row_y + row_h - 1), "PHRASE")
+
+        oc_y = min(height - 1, row_y + row_h + 1)
+        oc_h = max(3, int(height * 0.20))
+        oc_y1 = min(height - 1, oc_y + oc_h - 1)
+        _ascii_box(canvas, 0, oc_y, width - 1, oc_y1, "OPENCODE USAGE")
+
+        _ascii_box(canvas, 0, oc_y1, width - 1, height - 1, "NOW PLAYING")
+
+
+def _draw_calendar_summary(canvas, year, month, today, note_days):
+    """Esquema do calendário, com mês, dias da semana, hoje e anotações."""
+    height, width = len(canvas), len(canvas[0])
+    if width < 14 or height < 10:
+        _ascii_box(canvas, 0, 0, width - 1, height - 1, "CALENDAR")
+        return
+
+    # Card do topo: label à esquerda, hora à direita.
+    _ascii_box(canvas, 0, 0, width - 1, 2)
+    _canvas_write(canvas, 2, 1, "CALENDAR")
+    _canvas_write(canvas, max(2, width - 6), 1, "TIME")
+
+    # Card principal: mês, cabeçalho e grade (borda compartilhada com o topo).
+    my0, my1 = 2, height - 1
+    _ascii_box(canvas, 0, my0, width - 1, my1)
+    inner_x0, inner_x1 = 1, width - 2
+    inner_w = inner_x1 - inner_x0 + 1
+    col_w = max(2, inner_w // 7)
+
+    title = f"{MONTHS[month]} {year}"
+    title = title[:inner_w]
+    _canvas_write(canvas, inner_x0 + max(0, (inner_w - len(title)) // 2),
+                  my0 + 1, title)
+
+    header_y = my0 + 3
+    if col_w >= 4:
+        headers = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]
+    elif col_w == 3:
+        headers = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+    else:
+        headers = ["M", "T", "W", "T", "F", "S", "S"]
+    for i, name in enumerate(headers):
+        cell_x = inner_x0 + i * col_w
+        text = name[:col_w]
+        _canvas_write(canvas, cell_x + max(0, (col_w - len(text)) // 2),
+                      header_y, text)
+
+    grid_top = header_y + 2
+    grid_bottom = my1 - 1
+    span = max(1, grid_bottom - grid_top + 1)
+    is_current = (today.year == year and today.month == month)
+    weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(
+        year, month
+    )[:6]
+    nrows = max(1, len(weeks))
+    for r, week in enumerate(weeks):
+        row_y = grid_top + int((r + 0.5) * span / nrows)
+        if row_y > grid_bottom:
+            break
+        for c, day in enumerate(week):
+            if not day:
+                continue
+            cell_x = inner_x0 + c * col_w
+            if is_current and day == today.day:
+                if col_w >= 4:
+                    text = f"[{day}]"
+                elif day >= 10:
+                    text = f"*{day}"
+                else:
+                    text = f"[{day}]"
+            elif day in note_days:
+                text = f"{day}*"
+            else:
+                text = str(day)
+            text = text[:col_w]
+            _canvas_write(canvas, cell_x + max(0, (col_w - len(text)) // 2),
+                          row_y, text)
+
+
+def render_layout_summary(screen, orientation, width, height):
+    """Retorna o resumo esquemático em ASCII da tela/orientação atuais."""
+    canvas = _canvas_new(width, height)
+    portrait = orientation in ("portrait", "portrait_flip")
+    if screen == "calendar":
+        year, month = get_calendar_month()
+        notes = load_month_notes(year, month)
+        _draw_calendar_summary(canvas, year, month, datetime.date.today(),
+                               set(notes))
+    else:
+        _draw_home_summary(canvas, portrait)
+    return ["".join(row).rstrip() for row in canvas]
+
+
+def format_notes_panel(year, month, notes, width):
+    """Linhas do bloco de anotações do mês, exibido apenas na TUI."""
+    lines = [f" ANOTAÇÕES — {MONTHS[month]} {year}"[:width], "-" * width]
+    if not notes:
+        lines.append(" (sem anotações neste mês)")
+        return lines
+    for day in sorted(notes):
+        for label in notes[day]:
+            text = f"  {day:02d}  {label}"
+            if len(text) > width:
+                text = text[:max(0, width - 1)] + "…"
+            lines.append(text)
+    return lines
+
+
 def draw_interface():
-    """Desenha o painel de controle no terminal."""
+    """Desenha o painel de controle com o resumo esquemático da tela atual."""
     os.system("clear")
-    print("=" * 50)
-    print(" 🖥️  KINDLE DASHBOARD - PAINEL DE CONTROLE")
-    print("=" * 50)
-    status = "⏸️  PAUSADO" if is_paused else "▶️  RODANDO"
-    print(f" Status: {status}")
-    print(f" Última atualização: {last_update}")
-    print(f" Atualizações no Kindle: {loop_count}")
-    print(f" Orientação: {orientation_label(get_orientation())}")
-    print(f" IP do Kindle: {KINDLE_IP}")
-    print(f" Último erro: {last_error or 'nenhum'}")
-    print("-" * 50)
-    print(" Controles:")
-    print(" [P] Pausar / Retomar atualização")
-    print(" [R] Atualizar agora (sob demanda)")
-    print(" [J] Rotacionar a tela do Kindle")
-    print(" [Q] Sair do programa")
-    print("=" * 50)
+    data = load_panel_data()
+    screen = get_screen(data)
+    orientation = get_orientation(data)
+    portrait = orientation in ("portrait", "portrait_flip")
+    term = shutil.get_terminal_size(fallback=(80, 24))
+    panel_w = max(40, min(term.columns, 80))
+
+    # Anotações do mês visualizado: detalhe só no terminal, nunca no Kindle.
+    view_year, view_month = get_calendar_month(data)
+    notes = load_month_notes(view_year, view_month) if screen == "calendar" else {}
+    notes_lines = (format_notes_panel(view_year, view_month, notes, panel_w)
+                   if screen == "calendar" else [])
+
+    home_txt = "[HOME]" if screen == "home" else " Home "
+    cal_txt = "[CALENDAR]" if screen == "calendar" else "Calendar"
+    status_txt = "[PAUSADO]" if is_paused else "[RODANDO]"
+
+    header = [
+        "=" * panel_w,
+        " KINDLE DASHBOARD - PAINEL DE CONTROLE",
+        f" Tela ativa: {home_txt}  {cal_txt}  "
+        f"({SCREENS.index(screen) + 1}/{len(SCREENS)})",
+        f" Modo: {orientation_label(orientation)}",
+        f" Status: {status_txt} | Última: {last_update} | Envios: {loop_count}",
+    ]
+    if screen == "calendar":
+        header.append(f" Mês visualizado: {MONTHS[view_month]} {view_year}")
+    if last_error:
+        header.append(f" Erro: {last_error}"[:panel_w])
+    header.append(" [P] Pausar  [R] Atualizar  [J] Rotacionar  [<][>] Tela  [Q] Sair")
+    if screen == "calendar":
+        header.append(" Mês: [ anterior   ] próximo   [T] mês atual")
+    header.append("-" * panel_w)
+    for line in header:
+        print(line)
+
+    header_lines = len(header)
+    reserved = len(notes_lines) + (1 if notes_lines else 0)
+    max_rows = min(24, max(12, term.lines - header_lines - 1 - reserved))
+    aspect = (600 / 800) if portrait else (800 / 600)
+    max_cols = max(24, min(term.columns - 2, 88))
+    rows = max_rows
+    cols = round(rows * 2 * aspect)
+    if cols > max_cols:
+        cols = max_cols
+        rows = max(1, round(cols / (2 * aspect)))
+    if portrait:
+        cols = max(cols, 24)
+
+    for line in render_layout_summary(screen, orientation, cols, rows):
+        print(line)
+
+    if notes_lines:
+        print()
+        for line in notes_lines:
+            print(line)
 
 
 def main():
@@ -871,7 +1413,8 @@ def main():
             return 1
         print(
             f"[{datetime.datetime.now().strftime('%H:%M:%S')}] "
-            f"Painel atualizado! Modo: {orientation_label(get_orientation())}"
+            f"Painel atualizado! Tela: {screen_label(get_screen())} | "
+            f"Modo: {orientation_label(get_orientation())}"
         )
         return 0
 
@@ -888,6 +1431,7 @@ def main():
                 if not last_error:
                     print(
                         f"[{last_update}] Painel atualizado! "
+                        f"Tela: {screen_label(get_screen())} | "
                         f"Modo: {orientation_label(get_orientation())}"
                     )
                 draw_interface()  # Mostra o resultado do ciclo
@@ -914,6 +1458,37 @@ def main():
                         draw_interface()
                     else:
                         # Deixa o loop externo redesenhar já com o novo modo
+                        break
+                if key in ("<", ">", ",", "."):
+                    cycle_screen(-1 if key in ("<", ",") else 1)
+                    draw_interface()
+                    if is_paused:
+                        # Pausado: aplica na hora, sem retomar o loop
+                        update_once()
+                        draw_interface()
+                    else:
+                        # Deixa o loop externo desenhar a nova tela
+                        break
+                if key in ("[", "]") and get_screen() == "calendar":
+                    step_calendar_month(-1 if key == "[" else 1)
+                    draw_interface()
+                    if is_paused:
+                        # Pausado: aplica na hora, sem retomar o loop
+                        update_once()
+                        draw_interface()
+                    else:
+                        # Deixa o loop externo redesenhar com o novo mês
+                        break
+                if key == "t" and get_screen() == "calendar":
+                    today = datetime.date.today()
+                    set_calendar_month(today.year, today.month)
+                    draw_interface()
+                    if is_paused:
+                        # Pausado: aplica na hora, sem retomar o loop
+                        update_once()
+                        draw_interface()
+                    else:
+                        # Deixa o loop externo redesenhar o mês atual
                         break
     except KeyboardInterrupt:
         print("\nInterrompido pelo usuário. Saindo...")
