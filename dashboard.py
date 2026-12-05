@@ -50,6 +50,8 @@ DATA_FILE = os.path.join(BASE_DIR, "panel_data.json")
 CLOCK_ELGR = 1
 CLOCK_ELSH = 9
 CLOCK_WGHT = 600
+# Achatamento vertical do relógio: deixa os pontos " _ _ " em vez de " . . "
+CLOCK_SQUASH = 0.72
 
 # Datas em português sem depender do locale do sistema
 DIAS_SEMANA = [
@@ -169,14 +171,21 @@ def get_opencode_usage():
 
 
 def fmt_resets(resets_at_ms):
-    """Converte o timestamp de reset em 'Resets in Xh YYm'."""
+    """Converte o timestamp de reset em 'Resets in 1d 11h' ou 'Resets in 1h 23m'.
+
+    Regra: >= 24h mostra dias + horas; abaixo disso, horas + minutos.
+    """
     if not resets_at_ms:
         return ""
     delta = resets_at_ms / 1000 - time.time()
     if delta <= 60:
         return "Resets agora"
-    hours = int(delta // 3600)
+    total_hours = int(delta // 3600)
+    days = total_hours // 24
+    hours = total_hours % 24
     minutes = int((delta % 3600) // 60)
+    if days > 0:
+        return f"Resets in {days}d {hours}h"
     if hours > 0:
         return f"Resets in {hours}h {minutes:02d}m"
     return f"Resets in {minutes}m"
@@ -297,6 +306,28 @@ def load_font(path, size, axes=None):
         return font
     except Exception:
         return ImageFont.load_default()
+
+
+def paste_squished_text(img, text, font, center, squash=CLOCK_SQUASH):
+    """Renderiza o texto em canvas próprio e comprime verticalmente.
+
+    O resize com NEAREST preserva o 1-bit: os pontinhos do Handjet ficam
+    achatados (" _ _ ") em vez de esticados (" . . ").
+    """
+    pad = 10
+    bbox = font.getbbox(text)
+    w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
+    tile = Image.new("L", (w + 2 * pad, h + 2 * pad), color=255)
+    td = ImageDraw.Draw(tile)
+    td.fontmode = "1"
+    td.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=0)
+    new_h = max(1, int(tile.height * squash))
+    squished = tile.resize((tile.width, new_h), Image.NEAREST)
+    img.paste(
+        squished,
+        (int(center[0] - squished.width / 2), int(center[1] - squished.height / 2)),
+    )
 
 
 def card(draw, box, radius=20, width=3):
@@ -511,7 +542,7 @@ def create_dashboard():
 
     # ---------- Card 1: Relógio (topo esquerda) ----------
     card(draw, (24, 24, 420, 216))
-    draw.text((222, 102), now.strftime("%H:%M"), font=f_time, fill=0, anchor="mm")
+    paste_squished_text(img, now.strftime("%H:%M"), f_time, (222, 112))
     data_str = f"{DIAS_SEMANA[now.weekday()]}, {now.day} de {MESES[now.month]}"
     draw.text((222, 176), data_str, font=f_bold, fill=0, anchor="ma")
 
