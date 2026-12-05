@@ -42,16 +42,9 @@ TEMP_IMG_ROTATED = "/tmp/dashboard_rotated.png"
 INTERVAL = 60                       # Segundos entre atualizações (modo loop)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-FONT_HANDJET = os.path.join(BASE_DIR, "assets", "fonts", "Handjet[ELGR,ELSH,wght].ttf")
-FONT_NUNITO = os.path.join(BASE_DIR, "assets", "fonts", "Nunito[wght].ttf")
+# Fonte única: JetBrains Mono (OFL, variável wght 100–800)
+FONT_TEXT = os.path.join(BASE_DIR, "assets", "fonts", "JetBrainsMono[wght].ttf")
 DATA_FILE = os.path.join(BASE_DIR, "panel_data.json")
-
-# Estilo do relógio dotted/LED (letreiro denso como na foto de referência)
-CLOCK_ELGR = 2
-CLOCK_ELSH = 9
-CLOCK_WGHT = 800
-# Achatamento vertical do relógio: deixa os pontos " _ _ " em vez de " . . "
-CLOCK_SQUASH = 0.72
 
 # Datas em inglês sem depender do locale do sistema
 WEEKDAYS = [
@@ -84,6 +77,7 @@ def default_panel_data():
     return {
         "lat": None,
         "lon": None,
+        "art_cache": {},
         "opencode": [
             {"label": "5-hour window", "percent": 83},
             {"label": "Weekly", "percent": 33},
@@ -199,7 +193,7 @@ def get_opencode_usage():
 
 
 def fmt_resets(resets_at_ms):
-    """Converte o timestamp de reset em 'Resets in 1d 11h' ou 'Resets in 1h 23m'.
+    """Converte o timestamp de reset em tempo restante: '1d 11h' ou '1h 23m'.
 
     Regra: >= 24h mostra dias + horas; abaixo disso, horas + minutos.
     """
@@ -207,16 +201,16 @@ def fmt_resets(resets_at_ms):
         return ""
     delta = resets_at_ms / 1000 - time.time()
     if delta <= 60:
-        return "Resets agora"
+        return "now"
     total_hours = int(delta // 3600)
     days = total_hours // 24
     hours = total_hours % 24
     minutes = int((delta % 3600) // 60)
     if days > 0:
-        return f"Resets in {days}d {hours}h"
+        return f"{days}d {hours}h"
     if hours > 0:
-        return f"Resets in {hours}h {minutes:02d}m"
-    return f"Resets in {minutes}m"
+        return f"{hours}h {minutes:02d}m"
+    return f"{minutes}m"
 
 
 def get_weather(data):
@@ -250,19 +244,25 @@ def get_weather(data):
 
 def get_media_info():
     """Busca artista, título, capa e status de qualquer player via MPRIS."""
+    # Separador ASCII US (0x1f): títulos podem conter "|", quebrando um split simples.
+    sep = "\x1f"
     code, out, err = run_cmd(
         ["playerctl", "metadata",
-         "--format", "{{artist}}|{{title}}|{{mpris:artUrl}}|{{status}}"],
+         "--format", sep.join(
+             ["{{artist}}", "{{title}}", "{{mpris:artUrl}}",
+              "{{status}}", "{{xesam:url}}"]
+         )],
         timeout=5,
     )
     if code == 0:
-        parts = out.strip().split("|")
+        parts = out.strip().split(sep)
         if len(parts) >= 2 and (parts[0] or parts[1]):
             return {
                 "artist": clean_text(parts[0]),
                 "title": clean_text(parts[1]),
                 "art_url": parts[2].strip() if len(parts) > 2 else "",
                 "status": parts[3].strip() if len(parts) > 3 else "",
+                "url": parts[4].strip() if len(parts) > 4 else "",
             }
     if code in (127, 124):
         return {"error": f"playerctl: {err.strip()}"}
@@ -277,6 +277,62 @@ def clean_text(text):
 # ============================================================
 # Desenho
 # ============================================================
+
+def fetch_youtube_thumb(title, artist):
+    """Busca o vídeo no YouTube e retorna a URL da thumbnail (sem API key)."""
+    query = urllib.parse.quote_plus(f"{artist} {title}".strip())
+    url = f"https://www.youtube.com/results?search_query={query}&hl=en"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", "ignore")
+        match = re.search(r"watch\?v=([A-Za-z0-9_-]{11})", html)
+        if match:
+            return f"https://i.ytimg.com/vi/{match.group(1)}/hqdefault.jpg"
+    except Exception:
+        pass
+    return None
+
+
+def thumb_from_youtube_url(url):
+    """Extrai a thumbnail de uma URL watch?v=... do YouTube, se houver."""
+    match = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
+    if match:
+        return f"https://i.ytimg.com/vi/{match.group(1)}/hqdefault.jpg"
+    return None
+
+
+def resolve_art_url(media, data):
+    """Resolve a capa: art_url do player, vídeo do YouTube, cache ou busca."""
+    if not media:
+        return ""
+    local = media.get("art_url", "")
+    if local.lower().startswith("file://"):
+        path = urllib.parse.unquote(urllib.parse.urlparse(local).path)
+        if os.path.exists(path):
+            return local
+    elif local.lower().startswith(("http://", "https://")):
+        return local
+
+    cache = data.setdefault("art_cache", {})
+    key = f"{media.get('artist', '')}|{media.get('title', '')}"
+    if key in cache:
+        return cache[key]
+
+    # Player tocando YouTube: a própria URL do vídeo dá a thumbnail exata.
+    thumb = thumb_from_youtube_url(media.get("url", ""))
+    if not thumb and media.get("title"):
+        thumb = fetch_youtube_thumb(media.get("title", ""), media.get("artist", ""))
+    if thumb:
+        cache[key] = thumb
+        while len(cache) > 50:  # mantém as 50 mais recentes
+            cache.pop(next(iter(cache)))
+        save_panel_data(data)
+    return thumb or ""
+
 
 def load_font(path, size, axes=None):
     """Carrega uma TTF (variável, se axes for informado) com fallback."""
@@ -300,28 +356,6 @@ def load_font(path, size, axes=None):
         return font
     except Exception:
         return ImageFont.load_default()
-
-
-def paste_squished_text(img, text, font, center, squash=CLOCK_SQUASH):
-    """Renderiza o texto em canvas próprio e comprime verticalmente.
-
-    O resize com NEAREST preserva o 1-bit: os pontinhos do Handjet ficam
-    achatados (" _ _ ") em vez de esticados (" . . ").
-    """
-    pad = 10
-    bbox = font.getbbox(text)
-    w = bbox[2] - bbox[0]
-    h = bbox[3] - bbox[1]
-    tile = Image.new("L", (w + 2 * pad, h + 2 * pad), color=255)
-    td = ImageDraw.Draw(tile)
-    td.fontmode = "1"
-    td.text((pad - bbox[0], pad - bbox[1]), text, font=font, fill=0)
-    new_h = max(1, int(tile.height * squash))
-    squished = tile.resize((tile.width, new_h), Image.NEAREST)
-    img.paste(
-        squished,
-        (int(center[0] - squished.width / 2), int(center[1] - squished.height / 2)),
-    )
 
 
 def card(draw, box, radius=20, width=3):
@@ -422,15 +456,16 @@ def create_dashboard():
     # Texto 1-bit (sem anti-aliasing): nítido no e-ink, sem "amassado"
     draw.fontmode = "1"
 
-    f_time = load_font(FONT_HANDJET, 140, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
-    f_temp_dotted = load_font(FONT_HANDJET, 110, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
-    f_bold = load_font(FONT_NUNITO, 26, {"Weight": 700})
-    f_semi = load_font(FONT_NUNITO, 22, {"Weight": 600})
-    f_reg = load_font(FONT_NUNITO, 20, {"Weight": 500})
-    f_small = load_font(FONT_NUNITO, 16, {"Weight": 500})
-    f_quote = load_font(FONT_NUNITO, 22, {"Weight": 600})
-    f_player_title = load_font(FONT_NUNITO, 20, {"Weight": 700})
-    f_player_artist = load_font(FONT_NUNITO, 18, {"Weight": 500})
+    f_time = load_font(FONT_TEXT, 100, {"Weight": 800})
+    f_temp = load_font(FONT_TEXT, 84, {"Weight": 800})
+    f_bold = load_font(FONT_TEXT, 26, {"Weight": 700})
+    f_semi = load_font(FONT_TEXT, 22, {"Weight": 600})
+    f_reg = load_font(FONT_TEXT, 20, {"Weight": 500})
+    f_label = load_font(FONT_TEXT, 20, {"Weight": 600})
+    f_small = load_font(FONT_TEXT, 13, {"Weight": 500})
+    f_quote = load_font(FONT_TEXT, 22, {"Weight": 600})
+    f_player_title = load_font(FONT_TEXT, 20, {"Weight": 700})
+    f_player_artist = load_font(FONT_TEXT, 18, {"Weight": 500})
 
     # Moldura externa arredondada
     draw.rounded_rectangle((6, 6, WIDTH - 7, HEIGHT - 7), radius=26, outline=0, width=3)
@@ -439,7 +474,7 @@ def create_dashboard():
 
     # ---------- Card 1: Relógio (topo esquerda) ----------
     card(draw, (24, 24, 420, 216))
-    paste_squished_text(img, now.strftime("%H:%M"), f_time, (222, 112))
+    draw.text((222, 100), now.strftime("%H:%M"), font=f_time, fill=0, anchor="mm")
     date_str = f"{WEEKDAYS[now.weekday()]}, {MONTHS[now.month]} {now.day}"
     draw.text((222, 176), date_str, font=f_bold, fill=0, anchor="ma")
 
@@ -447,10 +482,10 @@ def create_dashboard():
     card(draw, (24, 234, 420, 386))
     weather = get_weather(data)
     if weather:
-        paste_squished_text(img, f"{weather['temp']}°C", f_temp_dotted, (128, 308))
+        draw.text((44, 300), f"{weather['temp']}°C", font=f_temp, fill=0, anchor="lm")
         cond = WMO_CONDITIONS.get(weather["code"], "—")
-        draw.text((268, 282), cond, font=f_semi, fill=0)
-        draw.text((268, 314), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
+        draw.text((252, 282), cond, font=f_label, fill=0)
+        draw.text((252, 314), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
     else:
         draw.text((44, 268), "Weather unavailable", font=f_bold, fill=0)
         draw.text((44, 304), "(no location — set lat/lon in panel_data.json)",
@@ -476,10 +511,10 @@ def create_dashboard():
     metrics = get_opencode_usage() or data.get("opencode", [])
     y0 = 92
     for metric in metrics:
-        draw.text((460, y0), clean_text(metric.get("label", "")), font=f_semi, fill=0)
+        draw.text((460, y0), clean_text(metric.get("label", "")), font=f_label, fill=0)
         resets = fmt_resets(metric.get("resets_at"))
         if resets:
-            draw.text((752 - draw.textlength(resets, font=f_small), y0 + 4),
+            draw.text((752 - draw.textlength(resets, font=f_small), y0 + 6),
                       resets, font=f_small, fill=0)
         draw_usage_bar(draw, 460, y0 + 30, int(metric.get("percent", 0)),
                        total_width=210)
@@ -492,7 +527,8 @@ def create_dashboard():
     card(draw, (440, 358, 776, 576))
     draw.text((460, 376), "NOW PLAYING", font=f_bold, fill=0)
     media = get_media_info()
-    draw_cover(img, draw, (media or {}).get("art_url", ""), (458, 416, 586, 544))
+    art_url = resolve_art_url(media, data)
+    draw_cover(img, draw, art_url, (458, 416, 586, 544))
     if media and (media.get("title") or media.get("artist")):
         tx, tw = 600, 156
         lines = wrap_text(draw, media.get("title", ""), f_player_title, tw, max_lines=3)
@@ -597,6 +633,7 @@ def draw_interface():
     print("-" * 50)
     print(" Controles:")
     print(" [P] Pausar / Retomar atualização")
+    print(" [R] Atualizar agora (sob demanda)")
     print(" [Q] Sair do programa")
     print("=" * 50)
 
@@ -650,6 +687,12 @@ def main():
                     return 0
                 if key == "p":
                     is_paused = not is_paused
+                    draw_interface()
+                if key == "r":
+                    if not is_paused:
+                        break  # atualiza já e reinicia a contagem do intervalo
+                    # Pausado: atualiza sob demanda sem retomar o loop
+                    update_once()
                     draw_interface()
     except KeyboardInterrupt:
         print("\nInterrompido pelo usuário. Saindo...")
