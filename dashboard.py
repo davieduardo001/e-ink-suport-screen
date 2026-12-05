@@ -53,14 +53,14 @@ CLOCK_WGHT = 600
 # Achatamento vertical do relógio: deixa os pontos " _ _ " em vez de " . . "
 CLOCK_SQUASH = 0.72
 
-# Datas em português sem depender do locale do sistema
-DIAS_SEMANA = [
-    "Segunda-feira", "Terça-feira", "Quarta-feira",
-    "Quinta-feira", "Sexta-feira", "Sábado", "Domingo",
+# Datas em inglês sem depender do locale do sistema
+WEEKDAYS = [
+    "Monday", "Tuesday", "Wednesday",
+    "Thursday", "Friday", "Saturday", "Sunday",
 ]
-MESES = [
-    "", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
-    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro",
+MONTHS = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
 ]
 
 # Emojis/símbolos que a fonte não tem glifo — virariam quadradinhos no e-ink
@@ -135,17 +135,17 @@ def detect_location():
 
 
 WMO_CONDITIONS = {
-    0: "Céu limpo", 1: "Predomínio de sol", 2: "Parcialmente nublado",
-    3: "Nublado", 45: "Névoa", 48: "Névoa", 51: "Chuvisco", 53: "Chuvisco",
-    55: "Chuvisco", 61: "Chuva fraca", 63: "Chuva", 65: "Chuva forte",
-    66: "Chuva congelante", 67: "Chuva congelante", 71: "Neve fraca",
-    73: "Neve", 75: "Neve forte", 80: "Pancadas", 81: "Pancadas",
-    82: "Pancadas fortes", 85: "Neve", 86: "Neve", 95: "Tempestade",
-    96: "Tempestade", 99: "Tempestade",
+    0: "Clear sky", 1: "Mostly sunny", 2: "Partly cloudy",
+    3: "Overcast", 45: "Fog", 48: "Fog", 51: "Light drizzle",
+    53: "Drizzle", 55: "Drizzle", 61: "Light rain", 63: "Rain",
+    65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain",
+    71: "Light snow", 73: "Snow", 75: "Heavy snow", 80: "Showers",
+    81: "Showers", 82: "Heavy showers", 85: "Snow", 86: "Snow",
+    95: "Thunderstorm", 96: "Thunderstorm", 99: "Thunderstorm",
 }
 
 # Timeboxes do dia: (rótulo, hora inicial, hora final) — médias diárias
-TIMEBOXES = [("Manhã", 6, 11), ("Tarde", 12, 17), ("Noite", 18, 23)]
+TIMEBOXES = [("Morning", 6, 11), ("Afternoon", 12, 17), ("Night", 18, 23)]
 
 
 def get_opencode_usage():
@@ -543,8 +543,8 @@ def create_dashboard():
     # ---------- Card 1: Relógio (topo esquerda) ----------
     card(draw, (24, 24, 420, 216))
     paste_squished_text(img, now.strftime("%H:%M"), f_time, (222, 112))
-    data_str = f"{DIAS_SEMANA[now.weekday()]}, {now.day} de {MESES[now.month]}"
-    draw.text((222, 176), data_str, font=f_bold, fill=0, anchor="ma")
+    date_str = f"{WEEKDAYS[now.weekday()]}, {MONTHS[now.month]} {now.day}"
+    draw.text((222, 176), date_str, font=f_bold, fill=0, anchor="ma")
 
     # ---------- Card 2: Clima (baixo esquerda) ----------
     card(draw, (24, 234, 420, 576))
@@ -554,7 +554,7 @@ def create_dashboard():
         icon_for_code(weather["code"])(draw, 356, 286, r=34)
         cond = WMO_CONDITIONS.get(weather["code"], "—")
         draw.text((44, 330), cond, font=f_semi, fill=0)
-        draw.text((44, 362), f"Umidade: {weather['humidity']}%", font=f_reg, fill=0)
+        draw.text((44, 362), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
         draw.line((44, 398, 400, 398), fill=0, width=2)
         for i, (label, temp, code) in enumerate(weather["timeboxes"]):
             cx = 104 + i * 118
@@ -563,13 +563,13 @@ def create_dashboard():
             t = f"{temp}°"
             draw.text((cx, 486), t, font=f_reg, fill=0, anchor="ma")
     else:
-        draw.text((44, 260), "Clima indisponível", font=f_bold, fill=0)
-        draw.text((44, 300), "(sem localização — defina lat/lon em", font=f_reg, fill=0)
+        draw.text((44, 260), "Weather unavailable", font=f_bold, fill=0)
+        draw.text((44, 300), "(no location — set lat/lon in", font=f_reg, fill=0)
         draw.text((44, 326), "panel_data.json)", font=f_reg, fill=0)
 
     # ---------- Card 3: Uso do OpenCode (topo direita) ----------
     card(draw, (440, 24, 776, 340))
-    draw.text((460, 44), "USO DO OPENCODE", font=f_bold, fill=0)
+    draw.text((460, 44), "OPENCODE USAGE", font=f_bold, fill=0)
     # Ao vivo via serviço local do OpenCode; fallback: panel_data.json
     metrics = get_opencode_usage() or data.get("opencode", [])
     y0 = 92
@@ -588,7 +588,7 @@ def create_dashboard():
 
     # ---------- Card 4: Player (baixo direita) ----------
     card(draw, (440, 358, 776, 576))
-    draw.text((460, 376), "TOCANDO AGORA", font=f_bold, fill=0)
+    draw.text((460, 376), "NOW PLAYING", font=f_bold, fill=0)
     media = get_media_info()
     draw_cover(img, draw, (media or {}).get("art_url", ""), (458, 416, 586, 544))
     if media and (media.get("title") or media.get("artist")):
@@ -606,9 +606,9 @@ def create_dashboard():
             draw.text((tx, ty), ln, font=f_player_artist, fill=0)
             ty += 22
     elif media and media.get("error"):
-        draw.text((600, 460), "Sem player", font=f_reg, fill=0)
+        draw.text((600, 460), "No player", font=f_reg, fill=0)
     else:
-        draw.text((600, 460), "Nada tocando", font=f_reg, fill=0)
+        draw.text((600, 460), "Nothing playing", font=f_reg, fill=0)
 
     img.save(TEMP_IMG)
 
