@@ -13,6 +13,10 @@ A grande vantagem desta abordagem é que ela é **100% local e via cabo USB**. O
 └─────────────┘                        └────────────────┘
 ```
 
+## 🎨 Preview
+
+![Preview do painel](assets/preview.png)
+
 ## 🛠️ 1. Preparação do Ambiente (Kindle)
 
 1. **Instalação do USBNetLite:**
@@ -108,16 +112,37 @@ O script roda no PC e executa, a cada ciclo:
 
 1. **Coleta de dados**
    - Relógio/data: `datetime` (dias e meses em português, sem depender do locale do sistema).
-   - Clima: `curl wttr.in/?format=%t+|+%C` (temperatura + condição).
-   - Mídia: `playerctl metadata` (MPRIS — funciona com Firefox, ncspot, Spotify, etc.), incluindo a URL da capa do álbum.
+   - Clima: API **Open-Meteo** (gratuita, sem chave) — temperatura, umidade, pressão e previsão de 4 horas. A localização é detectada pelo IP na primeira execução e fica em cache no `panel_data.json`.
+   - Mídia: `playerctl metadata` (MPRIS — funciona com Firefox/LibreWolf, ncspot, Spotify, etc.), incluindo a capa do álbum (aceita `file://` local e `http(s)`).
 2. **Renderização (Pillow)**
-   - Imagem 800×600 em tons de cinza (`modo L`), com capa do álbum baixada via `urllib` (apenas URLs `http/https`, com fallback visual se falhar).
+   - Imagem 800×600 em tons de cinza (`modo L`), com 4 cards arredondados: relógio, clima, uso do OpenCode e player.
+   - Relógio em fonte **dotted/LED** (Handjet, ELSH=9 — pontinhos) e texto em **Nunito** arredondada; ambas OFL, commitadas em `assets/fonts/`.
+   - Barra de uso do OpenCode: 10 quadradinhos por métrica, preenchidos com gradiente do cinza claro ao preto conforme o uso.
 3. **Envio**
    - A imagem é rotacionada 90° (`rotate(90, expand=True)`) para a orientação retrato da tela do Kindle.
    - Enviada via `scp` para `/mnt/us/documents/dashboard.png`.
 4. **Redesenho no Kindle**
    - `ssh root@<ip> '/usr/sbin/eips -c && /usr/sbin/eips -g /mnt/us/documents/dashboard.png -w gc16'`
    - `eips -c` limpa o framebuffer e `-w gc16` força um refresh completo (sem "fantasmas"). **Nota:** o suporte à flag `-w` varia entre firmwares — se o refresh ficar sujo no seu modelo, remova `-w gc16`.
+
+## ✏️ 4.1 Personalização (`panel_data.json`)
+
+Criado automaticamente na primeira execução, na pasta do projeto:
+
+```json
+{
+  "lat": -15.7798,
+  "lon": -47.9331,
+  "opencode": [
+    {"label": "5-hour window", "percent": 83},
+    {"label": "Weekly", "percent": 33},
+    {"label": "Monthly", "percent": 16}
+  ]
+}
+```
+
+- **`lat`/`lon`**: coordenadas do clima. Detectadas pelo IP na primeira execução — edite para a sua cidade se a detecção errar.
+- **`opencode`**: as 3 métricas exibidas com barras (0–100). Atualize à mão ou automatize depois.
 
 ## 🔙 5. Como Voltar o Kindle ao Normal
 
@@ -147,9 +172,11 @@ O **[KindleModding](https://kindlemodding.org/)** é o grupo central que mantém
 
 ## 🚧 7. Próximos Passos (To-Do)
 
-- [ ] Validar a extração da capa do YouTube pelo navegador Firefox (pode exigir fallback).
+- [x] ~~Criar um instalador `setup.sh` para automatizar a instalação das dependências no PC.~~ ✅
+- [x] ~~Validar a extração da capa pelo Firefox/LibreWolf (MPRIS expõe `file://`).~~ ✅
+- [ ] Modo "fast": partial refresh (sem flash branco) para intervalos curtos, com `gc16` de limpeza periódico.
 - [ ] Adicionar suporte a múltiplas resoluções (Paperwhite 4, Paperwhite 5, etc.) de forma dinâmica.
-- [ ] Criar uma interface web simples (via Flask) para editar as informações do bloco do OpenCode sem precisar abrir o código Python.
+- [ ] Criar uma interface web simples (via Flask) para editar o `panel_data.json` sem abrir o código.
 - [ ] Detectar automaticamente a interface USB e configurar o IP no `setup.sh`.
 
 ## 📄 Licença

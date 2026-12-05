@@ -7,6 +7,9 @@ venv/
 # Artefatos gerados pelo dashboard
 *.png
 
+# Dados locais do usuário (gerados em runtime)
+panel_data.json
+
 # Sistema / editor
 .DS_Store
 *.swp
