@@ -112,12 +112,15 @@ O script roda no PC e executa, a cada ciclo:
 
 1. **Coleta de dados**
    - Relógio/data: `datetime` (dias e meses em português, sem depender do locale do sistema).
-   - Clima: API **Open-Meteo** (gratuita, sem chave) — temperatura, umidade, pressão e previsão de 4 horas. A localização é detectada pelo IP na primeira execução e fica em cache no `panel_data.json`.
+   - Clima: API **Open-Meteo** (gratuita, sem chave) — temperatura e umidade atuais + previsão por **timebox do dia** (Manhã 06–11h, Tarde 12–17h, Noite 18–23h, com médias das temperaturas). A localização é detectada pelo IP na primeira execução e fica em cache no `panel_data.json`.
+   - **Uso do OpenCode ao vivo**: consulta o serviço local via `opencode api GET /api/experimental/usage/limits` — janelas de 5h/semana/mês com percentual real e contagem regressiva de reset ("Resets in 1h 23m"). Se o serviço não estiver rodando, usa os valores manuais do `panel_data.json`.
    - Mídia: `playerctl metadata` (MPRIS — funciona com Firefox/LibreWolf, ncspot, Spotify, etc.), incluindo a capa do álbum (aceita `file://` local e `http(s)`).
 2. **Renderização (Pillow)**
+   - Texto em **1-bit** (`draw.fontmode = "1"`): sem anti-aliasing — nítido no e-ink de 167ppi.
    - Imagem 800×600 em tons de cinza (`modo L`), com 4 cards arredondados: relógio, clima, uso do OpenCode e player.
    - Relógio em fonte **dotted/LED** (Handjet, ELSH=9 — pontinhos) e texto em **Nunito** arredondada; ambas OFL, commitadas em `assets/fonts/`.
-   - Barra de uso do OpenCode: 10 quadradinhos por métrica, preenchidos com gradiente do cinza claro ao preto conforme o uso.
+   - Ícones do clima em **estilo outline** (contorno preto, interior branco), desenhados com primitives.
+   - Barra de uso do OpenCode: 10 quadradinhos por métrica, gradiente quantizado em 4 tons de cinza.
 3. **Envio**
    - A imagem é rotacionada 90° (`rotate(90, expand=True)`) para a orientação retrato da tela do Kindle.
    - Enviada via `scp` para `/mnt/us/documents/dashboard.png`.
@@ -142,7 +145,7 @@ Criado automaticamente na primeira execução, na pasta do projeto:
 ```
 
 - **`lat`/`lon`**: coordenadas do clima. Detectadas pelo IP na primeira execução — edite para a sua cidade se a detecção errar.
-- **`opencode`**: as 3 métricas exibidas com barras (0–100). Atualize à mão ou automatize depois.
+- **`opencode`**: **apenas fallback** — por padrão o painel busca os valores ao vivo do serviço local do OpenCode (`opencode api`). Se o serviço não estiver rodando, estes valores manuais são usados.
 
 ## 🔙 5. Como Voltar o Kindle ao Normal
 
@@ -174,10 +177,11 @@ O **[KindleModding](https://kindlemodding.org/)** é o grupo central que mantém
 
 - [x] ~~Criar um instalador `setup.sh` para automatizar a instalação das dependências no PC.~~ ✅
 - [x] ~~Validar a extração da capa pelo Firefox/LibreWolf (MPRIS expõe `file://`).~~ ✅
-- [ ] Modo "fast": partial refresh (sem flash branco) para intervalos curtos, com `gc16` de limpeza periódico.
-- [ ] Adicionar suporte a múltiplas resoluções (Paperwhite 4, Paperwhite 5, etc.) de forma dinâmica.
-- [ ] Criar uma interface web simples (via Flask) para editar o `panel_data.json` sem abrir o código.
-- [ ] Detectar automaticamente a interface USB e configurar o IP no `setup.sh`.
+- [x] ~~Uso do OpenCode ao vivo com contagem de reset.~~ ✅
+- [ ] Modo "fast": partial refresh sem flash branco — [#1](https://github.com/davieduardo001/e-ink-suport-screen/issues/1)
+- [ ] Suporte a múltiplas resoluções (Paperwhite 4/5, Scribe, etc.) — [#2](https://github.com/davieduardo001/e-ink-suport-screen/issues/2)
+- [ ] Editor web (Flask) para o `panel_data.json` — [#3](https://github.com/davieduardo001/e-ink-suport-screen/issues/3)
+- [ ] Auto-detecção da interface USB no `setup.sh` — [#4](https://github.com/davieduardo001/e-ink-suport-screen/issues/4)
 
 ## 📄 Licença
 

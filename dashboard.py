@@ -25,6 +25,7 @@ import select
 import subprocess
 import sys
 import termios
+import time
 import tty
 import urllib.parse
 import urllib.request
@@ -141,9 +142,48 @@ WMO_CONDITIONS = {
     96: "Tempestade", 99: "Tempestade",
 }
 
+# Timeboxes do dia: (rótulo, hora inicial, hora final) — médias diárias
+TIMEBOXES = [("Manhã", 6, 11), ("Tarde", 12, 17), ("Noite", 18, 23)]
+
+
+def get_opencode_usage():
+    """Uso real do OpenCode via API do serviço local (janelas 5h/semana/mês)."""
+    code, out, _ = run_cmd(
+        ["opencode", "api", "GET", "/api/experimental/usage/limits"],
+        timeout=10,
+    )
+    if code != 0:
+        return None
+    try:
+        go = json.loads(out)["data"]["go"]
+        return [
+            {"label": "5-hour window", "percent": go["rolling"]["percent"],
+             "resets_at": go["rolling"].get("resetsAt")},
+            {"label": "Weekly", "percent": go["weekly"]["percent"],
+             "resets_at": go["weekly"].get("resetsAt")},
+            {"label": "Monthly", "percent": go["monthly"]["percent"],
+             "resets_at": go["monthly"].get("resetsAt")},
+        ]
+    except Exception:
+        return None
+
+
+def fmt_resets(resets_at_ms):
+    """Converte o timestamp de reset em 'Resets in Xh YYm'."""
+    if not resets_at_ms:
+        return ""
+    delta = resets_at_ms / 1000 - time.time()
+    if delta <= 60:
+        return "Resets agora"
+    hours = int(delta // 3600)
+    minutes = int((delta % 3600) // 60)
+    if hours > 0:
+        return f"Resets in {hours}h {minutes:02d}m"
+    return f"Resets in {minutes}m"
+
 
 def get_weather(data):
-    """Clima via Open-Meteo (sem API key): atual + previsão de 4 horas."""
+    """Clima via Open-Meteo (sem API key): atual + previsão por timebox do dia."""
     lat, lon = data.get("lat"), data.get("lon")
     if lat is None or lon is None:
         lat, lon = detect_location()
@@ -155,7 +195,7 @@ def get_weather(data):
 
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-        "&current=temperature_2m,relative_humidity_2m,surface_pressure,weather_code"
+        "&current=temperature_2m,relative_humidity_2m,weather_code"
         "&hourly=temperature_2m,weather_code&forecast_days=2&timezone=auto"
     )
     try:
@@ -163,8 +203,10 @@ def get_weather(data):
         with urllib.request.urlopen(req, timeout=15) as resp:
             j = json.loads(resp.read().decode())
         cur = j["current"]
-        now = datetime.datetime.now().replace(minute=0, second=0, microsecond=0)
-        hourly = []
+        now = datetime.datetime.now()
+
+        # Série horária completa (2 dias) para agregar por timebox do dia
+        series = []
         for t, temp, code in zip(
             j["hourly"]["time"],
             j["hourly"]["temperature_2m"],
@@ -174,16 +216,30 @@ def get_weather(data):
                 h = datetime.datetime.fromisoformat(t)
             except ValueError:
                 continue
-            if h >= now:
-                hourly.append((h.strftime("%H:%M"), round(temp), int(code)))
-            if len(hourly) == 4:
-                break
+            series.append((h, temp, int(code)))
+
+        timeboxes = []
+        for label, h0, h1 in TIMEBOXES:
+            slot = [
+                x for x in series
+                if x[0].date() == now.date() and h0 <= x[0].hour <= h1
+            ]
+            if not slot:  # Janela já passou hoje → usa a de amanhã
+                slot = [
+                    x for x in series
+                    if x[0].date() > now.date() and h0 <= x[0].hour <= h1
+                ]
+            if not slot:
+                continue
+            avg_temp = round(sum(x[1] for x in slot) / len(slot))
+            codes = [x[2] for x in slot]
+            dominant = max(set(codes), key=codes.count)
+            timeboxes.append((label, avg_temp, dominant))
         return {
             "temp": round(cur["temperature_2m"]),
             "humidity": round(cur["relative_humidity_2m"]),
-            "pressure": round(cur["surface_pressure"]),
             "code": int(cur["weather_code"]),
-            "hourly": hourly,
+            "timeboxes": timeboxes,
         }
     except Exception:
         return None
@@ -274,10 +330,26 @@ def truncate_line(draw, text, font, max_width):
     return text if text else "…"
 
 
-# --- Ícones do clima (primitives sólidas, ideais para e-ink) ---
+# --- Ícones do clima (estilo outline: contorno preto, interior branco) ---
+
+def _cloud_shape(d, cx, cy, s, fill, inset=0):
+    """Nuvem (3 círculos + base reta). Com inset>0 vira a parte interna branca."""
+    def circ(x, y, r):
+        r = max(2, r - inset)
+        d.ellipse((x - r, y - r, x + r, y + r), fill=fill)
+    circ(cx - 0.55 * s, cy - 0.05 * s, 0.45 * s)
+    circ(cx + 0.55 * s, cy - 0.05 * s, 0.45 * s)
+    circ(cx, cy - 0.25 * s, 0.65 * s)
+    d.rectangle(
+        (cx - 0.8 * s + inset, cy - 0.05 * s,
+         cx + 0.8 * s - inset, cy + 0.4 * s - inset),
+        fill=fill,
+    )
+
 
 def icon_sun(d, cx, cy, r=16):
     d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=0)
+    d.ellipse((cx - r + 4, cy - r + 4, cx + r - 4, cy + r - 4), fill=255)
     for i in range(8):
         a = math.pi / 4 * i
         d.line(
@@ -288,33 +360,35 @@ def icon_sun(d, cx, cy, r=16):
 
 
 def icon_cloud(d, cx, cy, r=16):
-    s = r
-    d.ellipse((cx - s, cy - s * 0.4, cx - s * 0.1, cy + s * 0.5), fill=0)
-    d.ellipse((cx - s * 0.5, cy - s * 0.9, cx + s * 0.7, cy + s * 0.4), fill=0)
-    d.ellipse((cx - s * 0.1, cy - s * 0.5, cx + s, cy + s * 0.4), fill=0)
-    d.rectangle((cx - s, cy - s * 0.1, cx + s, cy + s * 0.35), fill=0)
+    _cloud_shape(d, cx, cy, r, 0)
+    _cloud_shape(d, cx, cy, r, 255, inset=3)
 
 
 def icon_rain(d, cx, cy, r=14):
     s = r
-    icon_cloud(d, cx, cy - s * 0.5, s)
+    _cloud_shape(d, cx, cy - s * 0.55, s, 0)
+    _cloud_shape(d, cx, cy - s * 0.55, s, 255, inset=3)
     for i in (-1, 0, 1):
-        x = cx + i * s * 0.55
-        d.line((x, cy + s * 0.5, x - s * 0.25, cy + s * 1.3), fill=0, width=3)
+        x = cx + i * s * 0.6
+        y0 = cy + s * 0.45
+        d.line((x + 2, y0, x - 2, y0 + s * 0.7), fill=0, width=3)
 
 
 def icon_snow(d, cx, cy, r=14):
     s = r
-    icon_cloud(d, cx, cy - s * 0.5, s)
+    _cloud_shape(d, cx, cy - s * 0.55, s, 0)
+    _cloud_shape(d, cx, cy - s * 0.55, s, 255, inset=3)
     for i in (-1, 0, 1):
-        x = cx + i * s * 0.55
-        d.ellipse((x - 3, cy + s * 0.7 - 3, x + 3, cy + s * 0.7 + 3), fill=0)
+        x = cx + i * s * 0.6
+        y0 = cy + s * 0.75
+        d.ellipse((x - 3, y0 - 3, x + 3, y0 + 3), fill=0)
 
 
 def icon_fog(d, cx, cy, r=14):
     s = r
-    icon_cloud(d, cx, cy - s * 0.6, s)
-    for i, dy in enumerate((0.5, 0.95, 1.4)):
+    _cloud_shape(d, cx, cy - s * 0.6, s, 0)
+    _cloud_shape(d, cx, cy - s * 0.6, s, 255, inset=3)
+    for i, dy in enumerate((0.55, 1.0, 1.45)):
         d.line(
             (cx - s + i * 6, cy + s * dy, cx + s - i * 6, cy + s * dy),
             fill=0, width=3,
@@ -323,7 +397,8 @@ def icon_fog(d, cx, cy, r=14):
 
 def icon_storm(d, cx, cy, r=14):
     s = r
-    icon_cloud(d, cx, cy - s * 0.6, s)
+    _cloud_shape(d, cx, cy - s * 0.6, s, 0)
+    _cloud_shape(d, cx, cy - s * 0.6, s, 255, inset=3)
     d.polygon(
         [(cx + s * 0.1, cy + s * 0.3), (cx - s * 0.35, cy + s * 1.0),
          (cx + s * 0.05, cy + s * 1.0), (cx - s * 0.2, cy + s * 1.7),
@@ -334,8 +409,9 @@ def icon_storm(d, cx, cy, r=14):
 
 def icon_partly(d, cx, cy, r=16):
     s = r
-    icon_sun(d, cx - s * 0.6, cy - s * 0.6, r=s * 0.55)
-    icon_cloud(d, cx + s * 0.35, cy + s * 0.35, s * 0.75)
+    icon_sun(d, cx - s * 0.65, cy - s * 0.65, r=s * 0.5)
+    _cloud_shape(d, cx + s * 0.3, cy + s * 0.35, s * 0.7, 0)
+    _cloud_shape(d, cx + s * 0.3, cy + s * 0.35, s * 0.7, 255, inset=3)
 
 
 def icon_for_code(code):
@@ -364,19 +440,21 @@ def draw_music_note(d, cx, cy, s=20):
 
 
 def draw_usage_bar(draw, x, y, percent, total_width=190, height=20, segments=10):
-    """Barra segmentada: quadradinhos preenchidos escurecem conforme o uso."""
+    """Barra segmentada: gradiente quantizado em 4 tons (menos ruído no e-ink)."""
     seg_w = (total_width - (segments - 1) * 5) / segments
     filled = max(0, min(segments, round(percent / 100 * segments)))
+    levels = [96, 64, 32, 0]
     for i in range(segments):
         x0 = x + i * (seg_w + 5)
         box = (x0, y, x0 + seg_w, y + height)
         if i < filled and filled > 0:
-            # Gradiente do cinza claro ao preto ao longo dos preenchidos
+            # Gradiente do cinza claro ao preto, quantizado em 4 níveis
             t = i / max(1, filled - 1) if filled > 1 else 1
-            shade = int(120 - 120 * t)
+            raw = 120 - 120 * t
+            shade = min(levels, key=lambda v: abs(v - raw))
             draw.rounded_rectangle(box, radius=4, fill=shade)
         else:
-            draw.rounded_rectangle(box, radius=4, outline=100, width=2)
+            draw.rounded_rectangle(box, radius=4, outline=0, width=2)
 
 
 def draw_cover(img, draw, art_url, box):
@@ -414,12 +492,15 @@ def create_dashboard():
     data = load_panel_data()
     img = Image.new("L", (WIDTH, HEIGHT), color=255)
     draw = ImageDraw.Draw(img)
+    # Texto 1-bit (sem anti-aliasing): nítido no e-ink, sem "amassado"
+    draw.fontmode = "1"
 
-    f_time = load_font(FONT_HANDJET, 128, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
+    f_time = load_font(FONT_HANDJET, 140, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
     f_temp = load_font(FONT_NUNITO, 74, {"Weight": 800})
     f_bold = load_font(FONT_NUNITO, 26, {"Weight": 700})
     f_semi = load_font(FONT_NUNITO, 22, {"Weight": 600})
     f_reg = load_font(FONT_NUNITO, 20, {"Weight": 500})
+    f_small = load_font(FONT_NUNITO, 16, {"Weight": 500})
     f_player_title = load_font(FONT_NUNITO, 20, {"Weight": 700})
     f_player_artist = load_font(FONT_NUNITO, 18, {"Weight": 500})
 
@@ -429,59 +510,63 @@ def create_dashboard():
     now = datetime.datetime.now()
 
     # ---------- Card 1: Relógio (topo esquerda) ----------
-    card(draw, (24, 24, 462, 216))
-    draw.text((48, 30), now.strftime("%H:%M"), font=f_time, fill=0)
+    card(draw, (24, 24, 420, 216))
+    draw.text((222, 102), now.strftime("%H:%M"), font=f_time, fill=0, anchor="mm")
     data_str = f"{DIAS_SEMANA[now.weekday()]}, {now.day} de {MESES[now.month]}"
-    draw.text((48, 172), data_str, font=f_bold, fill=0)
+    draw.text((222, 176), data_str, font=f_bold, fill=0, anchor="ma")
 
     # ---------- Card 2: Clima (baixo esquerda) ----------
-    card(draw, (24, 234, 462, 576))
+    card(draw, (24, 234, 420, 576))
     weather = get_weather(data)
     if weather:
-        draw.text((48, 250), f"{weather['temp']}°C", font=f_temp, fill=0)
-        icon_for_code(weather["code"])(draw, 398, 286, r=34)
+        draw.text((44, 246), f"{weather['temp']}°C", font=f_temp, fill=0)
+        icon_for_code(weather["code"])(draw, 356, 286, r=34)
         cond = WMO_CONDITIONS.get(weather["code"], "—")
-        draw.text((48, 334), cond, font=f_semi, fill=0)
-        draw.text((48, 366), f"Umidade: {weather['humidity']}%", font=f_reg, fill=0)
-        draw.text((48, 394), f"Pressão: {weather['pressure']} hPa", font=f_reg, fill=0)
-        draw.line((48, 428, 438, 428), fill=0, width=2)
-        for i, (hh, temp, code) in enumerate(weather["hourly"]):
-            cx = 92 + i * 99
-            draw.text((cx - draw.textlength(hh, font=f_reg) / 2, 438), hh, font=f_reg, fill=0)
-            icon_for_code(code)(draw, cx, 478, r=13)
+        draw.text((44, 330), cond, font=f_semi, fill=0)
+        draw.text((44, 362), f"Umidade: {weather['humidity']}%", font=f_reg, fill=0)
+        draw.line((44, 398, 400, 398), fill=0, width=2)
+        for i, (label, temp, code) in enumerate(weather["timeboxes"]):
+            cx = 104 + i * 118
+            draw.text((cx, 410), label, font=f_reg, fill=0, anchor="ma")
+            icon_for_code(code)(draw, cx, 452, r=15)
             t = f"{temp}°"
-            draw.text((cx - draw.textlength(t, font=f_reg) / 2, 508), t, font=f_reg, fill=0)
+            draw.text((cx, 486), t, font=f_reg, fill=0, anchor="ma")
     else:
-        draw.text((48, 260), "Clima indisponível", font=f_bold, fill=0)
-        draw.text((48, 300), "(sem localização — defina lat/lon em", font=f_reg, fill=0)
-        draw.text((48, 326), "panel_data.json)", font=f_reg, fill=0)
+        draw.text((44, 260), "Clima indisponível", font=f_bold, fill=0)
+        draw.text((44, 300), "(sem localização — defina lat/lon em", font=f_reg, fill=0)
+        draw.text((44, 326), "panel_data.json)", font=f_reg, fill=0)
 
     # ---------- Card 3: Uso do OpenCode (topo direita) ----------
-    card(draw, (486, 24, 776, 340))
-    draw.text((506, 44), "USO DO OPENCODE", font=f_bold, fill=0)
+    card(draw, (440, 24, 776, 340))
+    draw.text((460, 44), "USO DO OPENCODE", font=f_bold, fill=0)
+    # Ao vivo via serviço local do OpenCode; fallback: panel_data.json
+    metrics = get_opencode_usage() or data.get("opencode", [])
     y0 = 92
-    for metric in data.get("opencode", []):
-        label = metric.get("label", "")
-        pct = int(metric.get("percent", 0))
-        draw.text((506, y0), clean_text(label), font=f_semi, fill=0)
-        draw_usage_bar(draw, 506, y0 + 30, pct, total_width=170)
-        pct_str = f"{pct}%"
+    for metric in metrics:
+        draw.text((460, y0), clean_text(metric.get("label", "")), font=f_semi, fill=0)
+        resets = fmt_resets(metric.get("resets_at"))
+        if resets:
+            draw.text((752 - draw.textlength(resets, font=f_small), y0 + 4),
+                      resets, font=f_small, fill=0)
+        draw_usage_bar(draw, 460, y0 + 30, int(metric.get("percent", 0)),
+                       total_width=210)
+        pct_str = f"{int(metric.get('percent', 0))}%"
         draw.text((752 - draw.textlength(pct_str, font=f_semi), y0 + 30), pct_str,
                   font=f_semi, fill=0)
         y0 += 78
 
     # ---------- Card 4: Player (baixo direita) ----------
-    card(draw, (486, 358, 776, 576))
-    draw.text((506, 376), "TOCANDO AGORA", font=f_bold, fill=0)
+    card(draw, (440, 358, 776, 576))
+    draw.text((460, 376), "TOCANDO AGORA", font=f_bold, fill=0)
     media = get_media_info()
-    draw_cover(img, draw, (media or {}).get("art_url", ""), (504, 416, 628, 540))
+    draw_cover(img, draw, (media or {}).get("art_url", ""), (458, 416, 586, 544))
     if media and (media.get("title") or media.get("artist")):
-        tx, tw = 642, 112
+        tx, tw = 600, 156
         lines = wrap_text(draw, media.get("title", ""), f_player_title, tw, max_lines=3)
         artist_lines = wrap_text(draw, media.get("artist", ""), f_player_artist,
-                                 tw, max_lines=1)
+                                 tw, max_lines=2)
         block_h = len(lines) * 24 + (6 + len(artist_lines) * 22 if artist_lines else 0)
-        ty = 416 + max(0, (124 - block_h) // 2)
+        ty = 416 + max(0, (128 - block_h) // 2)
         for ln in lines:
             draw.text((tx, ty), ln, font=f_player_title, fill=0)
             ty += 24
@@ -490,9 +575,9 @@ def create_dashboard():
             draw.text((tx, ty), ln, font=f_player_artist, fill=0)
             ty += 22
     elif media and media.get("error"):
-        draw.text((642, 460), "Sem player", font=f_reg, fill=0)
+        draw.text((600, 460), "Sem player", font=f_reg, fill=0)
     else:
-        draw.text((642, 460), "Nada tocando", font=f_reg, fill=0)
+        draw.text((600, 460), "Nada tocando", font=f_reg, fill=0)
 
     img.save(TEMP_IMG)
 
