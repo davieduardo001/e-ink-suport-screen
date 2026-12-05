@@ -46,10 +46,10 @@ FONT_HANDJET = os.path.join(BASE_DIR, "assets", "fonts", "Handjet[ELGR,ELSH,wght
 FONT_NUNITO = os.path.join(BASE_DIR, "assets", "fonts", "Nunito[wght].ttf")
 DATA_FILE = os.path.join(BASE_DIR, "panel_data.json")
 
-# Estilo do relógio dotted/LED (Element Shape do Handjet; 9 = pontinhos)
-CLOCK_ELGR = 1
+# Estilo do relógio dotted/LED (letreiro denso como na foto de referência)
+CLOCK_ELGR = 2
 CLOCK_ELSH = 9
-CLOCK_WGHT = 600
+CLOCK_WGHT = 800
 # Achatamento vertical do relógio: deixa os pontos " _ _ " em vez de " . . "
 CLOCK_SQUASH = 0.72
 
@@ -144,8 +144,36 @@ WMO_CONDITIONS = {
     95: "Thunderstorm", 96: "Thunderstorm", 99: "Thunderstorm",
 }
 
-# Timeboxes do dia: (rótulo, hora inicial, hora final) — médias diárias
-TIMEBOXES = [("Morning", 6, 11), ("Afternoon", 12, 17), ("Night", 18, 23)]
+# Frases do dia: rotacionam por dia do ano; sobrescreva em panel_data.json
+# com "phrases": [{"text": "...", "author": "..."}]
+BUILTIN_PHRASES = [
+    {"text": "Stay hungry, stay foolish.", "author": "Steve Jobs"},
+    {"text": "Talk is cheap. Show me the code.", "author": "Linus Torvalds"},
+    {"text": "Simplicity is the soul of efficiency.", "author": "Austin Freeman"},
+    {"text": "Make it work, make it right, make it fast.", "author": "Kent Beck"},
+    {"text": "The best way to predict the future is to invent it.", "author": "Alan Kay"},
+    {"text": "Programs must be written for people to read.", "author": "Harold Abelson"},
+    {"text": "Simplicity is prerequisite for reliability.", "author": "Edsger W. Dijkstra"},
+    {"text": "First, solve the problem. Then, write the code.", "author": "John Johnson"},
+    {"text": "Experience is the name everyone gives to their mistakes.", "author": "Oscar Wilde"},
+    {"text": "Quality is not an act, it is a habit.", "author": "Aristotle"},
+    {"text": "Well begun is half done.", "author": "Aristotle"},
+    {"text": "Action is the foundational key to all success.", "author": "Pablo Picasso"},
+    {"text": "Perfection is achieved when there is nothing left to take away.", "author": "Antoine de Saint-Exupéry"},
+    {"text": "The only way to do great work is to love what you do.", "author": "Steve Jobs"},
+]
+
+
+def get_phrase(data):
+    """Frase do dia: rotação diária; use 'phrases' no panel_data.json para customizar."""
+    user_list = data.get("phrases") or []
+    idx = datetime.date.today().timetuple().tm_yday
+    if user_list:
+        item = user_list[idx % len(user_list)]
+        if isinstance(item, str):
+            return {"text": item, "author": ""}
+        return {"text": item.get("text", ""), "author": item.get("author", "")}
+    return BUILTIN_PHRASES[idx % len(BUILTIN_PHRASES)]
 
 
 def get_opencode_usage():
@@ -192,7 +220,7 @@ def fmt_resets(resets_at_ms):
 
 
 def get_weather(data):
-    """Clima via Open-Meteo (sem API key): atual + previsão por timebox do dia."""
+    """Clima via Open-Meteo (sem API key): temperatura e umidade atuais."""
     lat, lon = data.get("lat"), data.get("lon")
     if lat is None or lon is None:
         lat, lon = detect_location()
@@ -204,51 +232,17 @@ def get_weather(data):
 
     url = (
         f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
-        "&current=temperature_2m,relative_humidity_2m,weather_code"
-        "&hourly=temperature_2m,weather_code&forecast_days=2&timezone=auto"
+        "&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto"
     )
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=15) as resp:
             j = json.loads(resp.read().decode())
         cur = j["current"]
-        now = datetime.datetime.now()
-
-        # Série horária completa (2 dias) para agregar por timebox do dia
-        series = []
-        for t, temp, code in zip(
-            j["hourly"]["time"],
-            j["hourly"]["temperature_2m"],
-            j["hourly"]["weather_code"],
-        ):
-            try:
-                h = datetime.datetime.fromisoformat(t)
-            except ValueError:
-                continue
-            series.append((h, temp, int(code)))
-
-        timeboxes = []
-        for label, h0, h1 in TIMEBOXES:
-            slot = [
-                x for x in series
-                if x[0].date() == now.date() and h0 <= x[0].hour <= h1
-            ]
-            if not slot:  # Janela já passou hoje → usa a de amanhã
-                slot = [
-                    x for x in series
-                    if x[0].date() > now.date() and h0 <= x[0].hour <= h1
-                ]
-            if not slot:
-                continue
-            avg_temp = round(sum(x[1] for x in slot) / len(slot))
-            codes = [x[2] for x in slot]
-            dominant = max(set(codes), key=codes.count)
-            timeboxes.append((label, avg_temp, dominant))
         return {
             "temp": round(cur["temperature_2m"]),
             "humidity": round(cur["relative_humidity_2m"]),
             "code": int(cur["weather_code"]),
-            "timeboxes": timeboxes,
         }
     except Exception:
         return None
@@ -361,105 +355,7 @@ def truncate_line(draw, text, font, max_width):
     return text if text else "…"
 
 
-# --- Ícones do clima (estilo outline: contorno preto, interior branco) ---
-
-def _cloud_shape(d, cx, cy, s, fill, inset=0):
-    """Nuvem (3 círculos + base reta). Com inset>0 vira a parte interna branca."""
-    def circ(x, y, r):
-        r = max(2, r - inset)
-        d.ellipse((x - r, y - r, x + r, y + r), fill=fill)
-    circ(cx - 0.55 * s, cy - 0.05 * s, 0.45 * s)
-    circ(cx + 0.55 * s, cy - 0.05 * s, 0.45 * s)
-    circ(cx, cy - 0.25 * s, 0.65 * s)
-    d.rectangle(
-        (cx - 0.8 * s + inset, cy - 0.05 * s,
-         cx + 0.8 * s - inset, cy + 0.4 * s - inset),
-        fill=fill,
-    )
-
-
-def icon_sun(d, cx, cy, r=16):
-    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=0)
-    d.ellipse((cx - r + 4, cy - r + 4, cx + r - 4, cy + r - 4), fill=255)
-    for i in range(8):
-        a = math.pi / 4 * i
-        d.line(
-            (cx + (r + 3) * math.cos(a), cy + (r + 3) * math.sin(a),
-             cx + (r + 10) * math.cos(a), cy + (r + 10) * math.sin(a)),
-            fill=0, width=3,
-        )
-
-
-def icon_cloud(d, cx, cy, r=16):
-    _cloud_shape(d, cx, cy, r, 0)
-    _cloud_shape(d, cx, cy, r, 255, inset=3)
-
-
-def icon_rain(d, cx, cy, r=14):
-    s = r
-    _cloud_shape(d, cx, cy - s * 0.55, s, 0)
-    _cloud_shape(d, cx, cy - s * 0.55, s, 255, inset=3)
-    for i in (-1, 0, 1):
-        x = cx + i * s * 0.6
-        y0 = cy + s * 0.45
-        d.line((x + 2, y0, x - 2, y0 + s * 0.7), fill=0, width=3)
-
-
-def icon_snow(d, cx, cy, r=14):
-    s = r
-    _cloud_shape(d, cx, cy - s * 0.55, s, 0)
-    _cloud_shape(d, cx, cy - s * 0.55, s, 255, inset=3)
-    for i in (-1, 0, 1):
-        x = cx + i * s * 0.6
-        y0 = cy + s * 0.75
-        d.ellipse((x - 3, y0 - 3, x + 3, y0 + 3), fill=0)
-
-
-def icon_fog(d, cx, cy, r=14):
-    s = r
-    _cloud_shape(d, cx, cy - s * 0.6, s, 0)
-    _cloud_shape(d, cx, cy - s * 0.6, s, 255, inset=3)
-    for i, dy in enumerate((0.55, 1.0, 1.45)):
-        d.line(
-            (cx - s + i * 6, cy + s * dy, cx + s - i * 6, cy + s * dy),
-            fill=0, width=3,
-        )
-
-
-def icon_storm(d, cx, cy, r=14):
-    s = r
-    _cloud_shape(d, cx, cy - s * 0.6, s, 0)
-    _cloud_shape(d, cx, cy - s * 0.6, s, 255, inset=3)
-    d.polygon(
-        [(cx + s * 0.1, cy + s * 0.3), (cx - s * 0.35, cy + s * 1.0),
-         (cx + s * 0.05, cy + s * 1.0), (cx - s * 0.2, cy + s * 1.7),
-         (cx + s * 0.45, cy + s * 0.85), (cx + s * 0.1, cy + s * 0.85)],
-        fill=0,
-    )
-
-
-def icon_partly(d, cx, cy, r=16):
-    s = r
-    icon_sun(d, cx - s * 0.65, cy - s * 0.65, r=s * 0.5)
-    _cloud_shape(d, cx + s * 0.3, cy + s * 0.35, s * 0.7, 0)
-    _cloud_shape(d, cx + s * 0.3, cy + s * 0.35, s * 0.7, 255, inset=3)
-
-
-def icon_for_code(code):
-    if code in (0, 1):
-        return icon_sun
-    if code == 2:
-        return icon_partly
-    if code in (3, 45, 48):
-        return icon_cloud
-    if code in range(51, 58) or code in range(61, 68) or code in range(80, 83):
-        return icon_rain
-    if code in range(71, 78) or code in (85, 86):
-        return icon_snow
-    if code in (95, 96, 99):
-        return icon_storm
-    return icon_cloud
-
+# --- Ícones desenhados (primitives 1-bit) ---
 
 def draw_music_note(d, cx, cy, s=20):
     """Nota musical desenhada (fallback quando não há capa)."""
@@ -527,11 +423,12 @@ def create_dashboard():
     draw.fontmode = "1"
 
     f_time = load_font(FONT_HANDJET, 140, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
-    f_temp = load_font(FONT_NUNITO, 74, {"Weight": 800})
+    f_temp_dotted = load_font(FONT_HANDJET, 110, {"Weight": CLOCK_WGHT, "Element Grid": CLOCK_ELGR, "Element Shape": CLOCK_ELSH})
     f_bold = load_font(FONT_NUNITO, 26, {"Weight": 700})
     f_semi = load_font(FONT_NUNITO, 22, {"Weight": 600})
     f_reg = load_font(FONT_NUNITO, 20, {"Weight": 500})
     f_small = load_font(FONT_NUNITO, 16, {"Weight": 500})
+    f_quote = load_font(FONT_NUNITO, 22, {"Weight": 600})
     f_player_title = load_font(FONT_NUNITO, 20, {"Weight": 700})
     f_player_artist = load_font(FONT_NUNITO, 18, {"Weight": 500})
 
@@ -546,26 +443,31 @@ def create_dashboard():
     date_str = f"{WEEKDAYS[now.weekday()]}, {MONTHS[now.month]} {now.day}"
     draw.text((222, 176), date_str, font=f_bold, fill=0, anchor="ma")
 
-    # ---------- Card 2: Clima (baixo esquerda) ----------
-    card(draw, (24, 234, 420, 576))
+    # ---------- Card 2: Clima compacto (esquerda, meio) ----------
+    card(draw, (24, 234, 420, 386))
     weather = get_weather(data)
     if weather:
-        draw.text((44, 246), f"{weather['temp']}°C", font=f_temp, fill=0)
-        icon_for_code(weather["code"])(draw, 356, 286, r=34)
+        paste_squished_text(img, f"{weather['temp']}°C", f_temp_dotted, (128, 308))
         cond = WMO_CONDITIONS.get(weather["code"], "—")
-        draw.text((44, 330), cond, font=f_semi, fill=0)
-        draw.text((44, 362), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
-        draw.line((44, 398, 400, 398), fill=0, width=2)
-        for i, (label, temp, code) in enumerate(weather["timeboxes"]):
-            cx = 104 + i * 118
-            draw.text((cx, 410), label, font=f_reg, fill=0, anchor="ma")
-            icon_for_code(code)(draw, cx, 452, r=15)
-            t = f"{temp}°"
-            draw.text((cx, 486), t, font=f_reg, fill=0, anchor="ma")
+        draw.text((268, 282), cond, font=f_semi, fill=0)
+        draw.text((268, 314), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
     else:
-        draw.text((44, 260), "Weather unavailable", font=f_bold, fill=0)
-        draw.text((44, 300), "(no location — set lat/lon in", font=f_reg, fill=0)
-        draw.text((44, 326), "panel_data.json)", font=f_reg, fill=0)
+        draw.text((44, 268), "Weather unavailable", font=f_bold, fill=0)
+        draw.text((44, 304), "(no location — set lat/lon in panel_data.json)",
+                  font=f_reg, fill=0)
+
+    # ---------- Card 3: Phrase of the day (esquerda, base) ----------
+    card(draw, (24, 404, 420, 576))
+    phrase = get_phrase(data)
+    draw.text((44, 424), "PHRASE OF THE DAY", font=f_bold, fill=0)
+    lines = wrap_text(draw, f"“{phrase.get('text', '')}”", f_quote, 356, max_lines=4)
+    ty = 464
+    for ln in lines:
+        draw.text((44, ty), ln, font=f_quote, fill=0)
+        ty += 28
+    author = phrase.get("author", "")
+    if author:
+        draw.text((44, ty + 4), f"— {author}", font=f_reg, fill=0)
 
     # ---------- Card 3: Uso do OpenCode (topo direita) ----------
     card(draw, (440, 24, 776, 340))

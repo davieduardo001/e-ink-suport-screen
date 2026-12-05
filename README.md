@@ -111,15 +111,15 @@ crontab -e
 O script roda no PC e executa, a cada ciclo:
 
 1. **Coleta de dados**
-   - Relógio/data: `datetime` (dias e meses em português, sem depender do locale do sistema).
-   - Clima: API **Open-Meteo** (gratuita, sem chave) — temperatura e umidade atuais + previsão por **timebox do dia** (Manhã 06–11h, Tarde 12–17h, Noite 18–23h, com médias das temperaturas). A localização é detectada pelo IP na primeira execução e fica em cache no `panel_data.json`.
-   - **Uso do OpenCode ao vivo**: consulta o serviço local via `opencode api GET /api/experimental/usage/limits` — janelas de 5h/semana/mês com percentual real e contagem regressiva de reset ("Resets in 1h 23m"). Se o serviço não estiver rodando, usa os valores manuais do `panel_data.json`.
+   - Relógio/data: `datetime` (em inglês, sem depender do locale do sistema).
+   - Clima: API **Open-Meteo** (gratuita, sem chave) — temperatura e umidade atuais. A localização é detectada pelo IP na primeira execução e fica em cache no `panel_data.json`.
+   - **Uso do OpenCode ao vivo**: consulta o serviço local via `opencode api GET /api/experimental/usage/limits` — janelas de 5h/semana/mês com percentual real e contagem regressiva de reset ("Resets in 1d 11h" ou "Resets in 1h 23m"). Se o serviço não estiver rodando, usa os valores manuais do `panel_data.json`.
+   - **Phrase of the Day**: frase rotacionada por dia (lista embutida ou customizável no `panel_data.json`).
    - Mídia: `playerctl metadata` (MPRIS — funciona com Firefox/LibreWolf, ncspot, Spotify, etc.), incluindo a capa do álbum (aceita `file://` local e `http(s)`).
 2. **Renderização (Pillow)**
    - Texto em **1-bit** (`draw.fontmode = "1"`): sem anti-aliasing — nítido no e-ink de 167ppi.
-   - Imagem 800×600 em tons de cinza (`modo L`), com 4 cards arredondados: relógio, clima, uso do OpenCode e player.
-   - Relógio em fonte **dotted/LED** (Handjet, ELSH=9 — pontinhos) e texto em **Nunito** arredondada; ambas OFL, commitadas em `assets/fonts/`.
-   - Ícones do clima em **estilo outline** (contorno preto, interior branco), desenhados com primitives.
+   - Imagem 800×600 em tons de cinza (`modo L`), com cards arredondados: relógio, clima, uso do OpenCode, player e *Phrase of the Day*.
+   - Relógio e temperatura em fonte **dotted/LED densa** (Handjet, ELGR=2/ELSH=9 — grade de pontos como um letreiro, achatada via `CLOCK_SQUASH`) e texto em **Nunito** arredondada; ambas OFL, commitadas em `assets/fonts/`.
    - Barra de uso do OpenCode: 10 quadradinhos por métrica, gradiente quantizado em 4 tons de cinza.
 3. **Envio**
    - A imagem é rotacionada 90° (`rotate(90, expand=True)`) para a orientação retrato da tela do Kindle.
@@ -146,6 +146,7 @@ Criado automaticamente na primeira execução, na pasta do projeto:
 
 - **`lat`/`lon`**: coordenadas do clima. Detectadas pelo IP na primeira execução — edite para a sua cidade se a detecção errar.
 - **`opencode`**: **apenas fallback** — por padrão o painel busca os valores ao vivo do serviço local do OpenCode (`opencode api`). Se o serviço não estiver rodando, estes valores manuais são usados.
+- **`phrases`** (opcional): lista de frases para o bloco *Phrase of the Day*, rotacionadas por dia. Sem ela, usa uma lista embutida no script. Formato: `[{"text": "...", "author": "..."}]` ou apenas strings.
 
 ## 🔙 5. Como Voltar o Kindle ao Normal
 
