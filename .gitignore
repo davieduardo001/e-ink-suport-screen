@@ -6,6 +6,7 @@ venv/
 
 # Artefatos gerados pelo dashboard
 *.png
+!assets/preview.png
 
 # Dados locais do usuário (gerados em runtime)
 panel_data.json
