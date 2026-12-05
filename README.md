@@ -23,10 +23,16 @@ A grande vantagem desta abordagem é que ela é **100% local e via cabo USB**. O
 2. **Ativação da Rede USB:**
    No KUAL, acesse `USBNetLite` → `Toggle USBNetwork` (ou digite `;un` na barra de busca).
 3. **Acesso SSH:**
-   O IP padrão do Kindle via USBNet é `192.168.15.244`. A senha padrão de root é `kindle`. Para configurar chaves SSH sem senha, use o comando no PC:
+   O IP padrão do Kindle via USBNet é `192.168.15.244`. A senha padrão de root é `kindle`. Para configurar chaves SSH sem senha:
    ```bash
    ssh-copy-id root@192.168.15.244
    ```
+
+   > ⚠️ **Importante (USBNetLite):** o dropbear do USBNetLite tem o caminho das chaves **hardcoded** — ele lê apenas `/mnt/us/usbnetlite/etc/dropbear/authorized_keys` e ignora `~/.ssh`, `/root/.ssh` e `/etc/dropbear`. O `ssh-copy-id` sozinho **não funciona**. Depois de rodá-lo (vai gravar no lugar errado, tudo bem), copie a chave manualmente:
+   > ```bash
+   > cat ~/.ssh/id_rsa.pub | ssh root@192.168.15.244 'mkdir -p /mnt/us/usbnetlite/etc/dropbear && cat >> /mnt/us/usbnetlite/etc/dropbear/authorized_keys && echo KEY-PLACED'
+   > ```
+   > *(o dropbear do USBNetLite não checa permissões do arquivo, então o vfat de `/mnt/us` não é problema)*
 
 ## 💻 2. Preparação do Ambiente (PC / Linux)
 
