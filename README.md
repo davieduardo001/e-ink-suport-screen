@@ -81,7 +81,10 @@ O terminal mostra um painel de controle com o status, horário da última atuali
 |-------|------|
 | `P`   | Pausar / retomar as atualizações (congela a tela atual do Kindle) |
 | `R`   | Atualizar agora, sob demanda (reinicia a contagem do intervalo) |
+| `J`   | Rotacionar a tela do Kindle (cicla 4 orientações) |
 | `Q`   | Sair do programa de forma limpa |
+
+A tecla `J` cicla entre: **horizontal direita** (padrão), **em pé (retrato)**, **horizontal esquerda (invertida)** e **cabeça para baixo**. A escolha fica salva no `panel_data.json` e é respeitada pelo modo `--once`/cron. No modo retrato o layout se adapta (cards empilhados e sem títulos, para caber melhor).
 
 Opções úteis:
 
@@ -117,15 +120,17 @@ O script roda no PC e executa, a cada ciclo:
    - **Uso do OpenCode ao vivo**: consulta o serviço local via `opencode api GET /api/experimental/usage/limits` — janelas de 5h/semana/mês com percentual real e tempo restante até o reset, exibido **apenas como tempo** (`1d 11h`, `1h 23m` ou `59m`). Se o serviço não estiver rodando, usa os valores manuais do `panel_data.json`.
    - **Phrase of the Day**: frase rotacionada por dia (lista embutida ou customizável no `panel_data.json`), com o autor logo após o texto.
    - Mídia: `playerctl metadata` (MPRIS — funciona com Firefox/LibreWolf, ncspot, Spotify, etc.), incluindo a capa do álbum (aceita `file://` local e `http(s)`).
-   - **Capa via YouTube**: se o player não fornecer `art_url`, o painel usa a URL do vídeo (`xesam:url`) quando for YouTube ou busca "artista + título" e baixa a thumbnail de `i.ytimg.com` (sem API key). O resultado fica em cache (`art_cache` no `panel_data.json`).
+   - **Capa via foto do canal (YouTube)**: quando o player está tocando um vídeo do YouTube (URL em `xesam:url`), o painel busca a **foto do canal** na página do vídeo (`yt3.ggpht.com`, sem API key). Se não achar, usa a capa do player e, por fim, a thumbnail do vídeo via busca "artista + título". Tudo fica em cache (`art_cache` no `panel_data.json`).
 2. **Renderização (Pillow)**
    - Texto em **1-bit** (`draw.fontmode = "1"`): sem anti-aliasing — nítido no e-ink de 167ppi.
-   - Imagem 800×600 em tons de cinza (`modo L`), com cards arredondados: relógio, clima, uso do OpenCode, player e *Phrase of the Day*.
+   - Dois layouts em tons de cinza (`modo L`), conforme a orientação:
+     - **Horizontal (800×600)**: cards em duas colunas — relógio, clima, *Phrase of the Day*, uso do OpenCode e player.
+     - **Retrato (600×800)**: cards empilhados e **sem títulos** (economiza espaço), com a barra de uso sempre abaixo do label.
    - Fonte única **JetBrains Mono** (variável, pesos 100–800) em todo o painel — relógio, temperatura, labels e texto. Licença OFL, commitada em `assets/fonts/`.
    - Clima compacto: temperatura em destaque + condição + umidade.
    - Barra de uso do OpenCode: 10 quadradinhos por métrica, gradiente quantizado em 4 tons de cinza.
 3. **Envio**
-   - A imagem é rotacionada 90° (`rotate(90, expand=True)`) para a orientação retrato da tela do Kindle.
+   - A imagem é rotacionada conforme a orientação escolhida com `J` (90° no padrão horizontal, 0°/180° no retrato, 270° no horizontal invertido) para preencher o framebuffer 600×800 do Kindle.
    - Enviada via `scp` para `/mnt/us/documents/dashboard.png`.
 4. **Redesenho no Kindle**
    - `ssh root@<ip> '/usr/sbin/eips -c && /usr/sbin/eips -g /mnt/us/documents/dashboard.png -w gc16'`
@@ -139,6 +144,7 @@ Criado automaticamente na primeira execução, na pasta do projeto:
 {
   "lat": -15.7798,
   "lon": -47.9331,
+  "orientation": "landscape_right",
   "opencode": [
     {"label": "5-hour window", "percent": 83},
     {"label": "Weekly", "percent": 33},
@@ -148,9 +154,10 @@ Criado automaticamente na primeira execução, na pasta do projeto:
 ```
 
 - **`lat`/`lon`**: coordenadas do clima. Detectadas pelo IP na primeira execução — edite para a sua cidade se a detecção errar.
+- **`orientation`**: orientação atual da tela (`landscape_right`, `portrait`, `landscape_left` ou `portrait_flip`). Alterada pela tecla `J`.
 - **`opencode`**: **apenas fallback** — por padrão o painel busca os valores ao vivo do serviço local do OpenCode (`opencode api`). Se o serviço não estiver rodando, estes valores manuais são usados.
 - **`phrases`** (opcional): lista de frases para o bloco *Phrase of the Day*, rotacionadas por dia. Sem ela, usa uma lista embutida no script. Formato: `[{"text": "...", "author": "..."}]` ou apenas strings.
-- **`art_cache`** (gerenciado automaticamente): cache das thumbnails do YouTube por `artista|título` (até 50 entradas). Pode apagar para forçar nova busca.
+- **`art_cache`** (gerenciado automaticamente): cache das fotos de canal/thumbnails do YouTube (até 50 entradas). Pode apagar para forçar nova busca.
 
 ## 🔙 5. Como Voltar o Kindle ao Normal
 

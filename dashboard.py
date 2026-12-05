@@ -9,6 +9,8 @@ Modos de uso:
 
 Controles da TUI (exclusivos de Linux/macOS, via termios):
   [P] Pausar / Retomar atualizações
+  [R] Atualizar agora (sob demanda)
+  [J] Rotacionar a tela do Kindle (4 modos)
   [Q] Sair do programa
 
 Nota: use OU o loop com TUI OU o cron com --once. Nunca os dois ao mesmo
@@ -40,6 +42,27 @@ KINDLE_IMG_PATH = "/mnt/us/documents/dashboard.png"
 TEMP_IMG = "/tmp/dashboard_landscape.png"
 TEMP_IMG_ROTATED = "/tmp/dashboard_rotated.png"
 INTERVAL = 60                       # Segundos entre atualizações (modo loop)
+
+# Orientações: o framebuffer do Kindle é 600x800 (retrato). A "direção" é
+# só a rotação aplicada à imagem antes de enviar.
+ORIENTATION_MODES = [
+    "landscape_right",   # atual: layout 800x600 -> rotate(90)
+    "portrait",          # em pé: layout 600x800 -> rotate(0)
+    "landscape_left",    # horizontal invertido -> rotate(270)
+    "portrait_flip",     # cabeça para baixo: 600x800 -> rotate(180)
+]
+ORIENTATION_LABELS = {
+    "landscape_right": "Horizontal direita (atual)",
+    "portrait": "Em pé (retrato)",
+    "landscape_left": "Horizontal esquerda (invertido)",
+    "portrait_flip": "Cabeça para baixo",
+}
+ORIENTATION_ROTATION = {
+    "landscape_right": 90,
+    "portrait": 0,
+    "landscape_left": 270,
+    "portrait_flip": 180,
+}
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Fonte única: JetBrains Mono (OFL, variável wght 100–800)
@@ -77,6 +100,7 @@ def default_panel_data():
     return {
         "lat": None,
         "lon": None,
+        "orientation": "landscape_right",
         "art_cache": {},
         "opencode": [
             {"label": "5-hour window", "percent": 83},
@@ -108,6 +132,27 @@ def save_panel_data(data):
             json.dump(data, f, indent=2, ensure_ascii=False)
     except OSError:
         pass
+
+
+def get_orientation(data=None):
+    """Retorna a orientação salva (ou o padrão, se inválida)."""
+    data = data if data is not None else load_panel_data()
+    orientation = data.get("orientation")
+    return orientation if orientation in ORIENTATION_MODES else ORIENTATION_MODES[0]
+
+
+def orientation_label(orientation):
+    return ORIENTATION_LABELS.get(orientation, orientation)
+
+
+def cycle_orientation():
+    """Avança para o próximo modo de orientação e persiste no JSON."""
+    data = load_panel_data()
+    current = get_orientation(data)
+    nxt = ORIENTATION_MODES[(ORIENTATION_MODES.index(current) + 1) % len(ORIENTATION_MODES)]
+    data["orientation"] = nxt
+    save_panel_data(data)
+    return nxt
 
 
 def detect_location():
@@ -297,18 +342,76 @@ def fetch_youtube_thumb(title, artist):
     return None
 
 
+def youtube_video_id(url):
+    """Extrai o ID de 11 caracteres de uma URL do YouTube."""
+    match = re.search(
+        r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", url or ""
+    )
+    return match.group(1) if match else None
+
+
 def thumb_from_youtube_url(url):
     """Extrai a thumbnail de uma URL watch?v=... do YouTube, se houver."""
-    match = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})", url or "")
-    if match:
-        return f"https://i.ytimg.com/vi/{match.group(1)}/hqdefault.jpg"
+    vid = youtube_video_id(url)
+    if vid:
+        return f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+    return None
+
+
+def fetch_channel_avatar(video_id):
+    """Foto (avatar) do canal dono do vídeo, direto da página do YouTube.
+
+    O avatar fica em yt3.ggpht.com e aparece no videoOwnerRenderer do HTML.
+    Pedimos a versão =s400 para ficar nítida no quadrado da capa.
+    """
+    if not video_id:
+        return None
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            html = resp.read().decode("utf-8", "ignore")
+        match = re.search(
+            r'"videoOwnerRenderer":\{.{0,1500}?"thumbnails":\[\{"url":"'
+            r'(https://yt3\.ggpht\.com/[^"]+)"',
+            html, re.S,
+        )
+        if not match:
+            # fallback: primeiro avatar do canal presente na página
+            match = re.search(
+                r"(https://yt3\.ggpht\.com/[A-Za-z0-9_\-%/=.\?]+)", html
+            )
+        if match:
+            return re.sub(r"=s\d+.*$", "=s400-c-k-c0x0", match.group(1))
+    except Exception:
+        pass
     return None
 
 
 def resolve_art_url(media, data):
-    """Resolve a capa: art_url do player, vídeo do YouTube, cache ou busca."""
+    """Resolve a capa: foto do canal (YouTube), art_url do player ou thumbnail."""
     if not media:
         return ""
+    cache = data.setdefault("art_cache", {})
+    key = f"{media.get('artist', '')}|{media.get('title', '')}"
+    video_id = youtube_video_id(media.get("url", ""))
+
+    # 1) Tocando YouTube: foto do canal (preferência do painel).
+    if video_id:
+        channel_key = f"channel:{video_id}"
+        if channel_key in cache:
+            return cache[channel_key]
+        avatar = fetch_channel_avatar(video_id)
+        if avatar:
+            cache[channel_key] = avatar
+            while len(cache) > 50:  # mantém as 50 mais recentes
+                cache.pop(next(iter(cache)))
+            save_panel_data(data)
+            return avatar
+
+    # 2) Capa fornecida pelo player (arquivo local existente ou http).
     local = media.get("art_url", "")
     if local.lower().startswith("file://"):
         path = urllib.parse.unquote(urllib.parse.urlparse(local).path)
@@ -317,18 +420,15 @@ def resolve_art_url(media, data):
     elif local.lower().startswith(("http://", "https://")):
         return local
 
-    cache = data.setdefault("art_cache", {})
-    key = f"{media.get('artist', '')}|{media.get('title', '')}"
+    # 3) Cache por faixa, thumbnail do vídeo ou busca "artista + título".
     if key in cache:
         return cache[key]
-
-    # Player tocando YouTube: a própria URL do vídeo dá a thumbnail exata.
     thumb = thumb_from_youtube_url(media.get("url", ""))
     if not thumb and media.get("title"):
         thumb = fetch_youtube_thumb(media.get("title", ""), media.get("artist", ""))
     if thumb:
         cache[key] = thumb
-        while len(cache) > 50:  # mantém as 50 mais recentes
+        while len(cache) > 50:
             cache.pop(next(iter(cache)))
         save_panel_data(data)
     return thumb or ""
@@ -449,8 +549,16 @@ def draw_cover(img, draw, art_url, box):
 
 
 def create_dashboard():
-    """Gera a imagem do painel (800x600, tons de cinza) e salva em TEMP_IMG."""
+    """Gera a imagem do painel conforme a orientação salva e grava em TEMP_IMG."""
     data = load_panel_data()
+    if get_orientation(data) in ("portrait", "portrait_flip"):
+        create_portrait_dashboard(data)
+    else:
+        create_landscape_dashboard(data)
+
+
+def create_landscape_dashboard(data):
+    """Layout horizontal 800x600 (modo atual)."""
     img = Image.new("L", (WIDTH, HEIGHT), color=255)
     draw = ImageDraw.Draw(img)
     # Texto 1-bit (sem anti-aliasing): nítido no e-ink, sem "amassado"
@@ -551,6 +659,103 @@ def create_dashboard():
     img.save(TEMP_IMG)
 
 
+def create_portrait_dashboard(data):
+    """Layout retrato 600x800, sem títulos de card (economiza espaço)."""
+    w, h = 600, 800
+    img = Image.new("L", (w, h), color=255)
+    draw = ImageDraw.Draw(img)
+    draw.fontmode = "1"
+
+    f_time = load_font(FONT_TEXT, 100, {"Weight": 800})
+    f_temp = load_font(FONT_TEXT, 64, {"Weight": 800})
+    f_date = load_font(FONT_TEXT, 26, {"Weight": 700})
+    f_semi = load_font(FONT_TEXT, 20, {"Weight": 600})
+    f_reg = load_font(FONT_TEXT, 19, {"Weight": 500})
+    f_label = load_font(FONT_TEXT, 20, {"Weight": 600})
+    f_small = load_font(FONT_TEXT, 13, {"Weight": 500})
+    f_quote = load_font(FONT_TEXT, 19, {"Weight": 600})
+    f_player_title = load_font(FONT_TEXT, 22, {"Weight": 700})
+    f_player_artist = load_font(FONT_TEXT, 18, {"Weight": 500})
+
+    # Moldura externa arredondada
+    draw.rounded_rectangle((6, 6, w - 7, h - 7), radius=26, outline=0, width=3)
+
+    now = datetime.datetime.now()
+
+    # ---------- Relógio (topo, largura total) ----------
+    card(draw, (24, 24, 576, 174))
+    draw.text((300, 84), now.strftime("%H:%M"), font=f_time, fill=0, anchor="mm")
+    date_str = f"{WEEKDAYS[now.weekday()]}, {MONTHS[now.month]} {now.day}"
+    draw.text((300, 136), date_str, font=f_date, fill=0, anchor="ma")
+
+    # ---------- Clima (esquerda, meio; sem título) ----------
+    card(draw, (24, 188, 294, 358))
+    weather = get_weather(data)
+    if weather:
+        draw.text((44, 248), f"{weather['temp']}°C", font=f_temp, fill=0, anchor="lm")
+        cond = WMO_CONDITIONS.get(weather["code"], "—")
+        draw.text((44, 296), cond, font=f_semi, fill=0)
+        draw.text((44, 324), f"Humidity: {weather['humidity']}%", font=f_reg, fill=0)
+    else:
+        draw.text((44, 250), "Weather", font=f_semi, fill=0)
+        draw.text((44, 278), "unavailable", font=f_semi, fill=0)
+
+    # ---------- Frase do dia (direita, meio; sem título) ----------
+    card(draw, (306, 188, 576, 358))
+    phrase = get_phrase(data)
+    lines = wrap_text(draw, f"“{phrase.get('text', '')}”", f_quote, 230, max_lines=4)
+    ty = 208
+    for ln in lines:
+        draw.text((326, ty), ln, font=f_quote, fill=0)
+        ty += 24
+    author = phrase.get("author", "")
+    if author:
+        draw.text((326, ty + 4), f"— {author}", font=f_reg, fill=0)
+
+    # ---------- Uso do OpenCode (sem título; barra abaixo do label) ----------
+    card(draw, (24, 372, 576, 562))
+    metrics = get_opencode_usage() or data.get("opencode", [])
+    y0 = 392
+    for metric in metrics:
+        draw.text((44, y0), clean_text(metric.get("label", "")), font=f_label, fill=0)
+        resets = fmt_resets(metric.get("resets_at"))
+        if resets:
+            draw.text((556 - draw.textlength(resets, font=f_small), y0 + 4),
+                      resets, font=f_small, fill=0)
+        draw_usage_bar(draw, 44, y0 + 28, int(metric.get("percent", 0)),
+                       total_width=360)
+        pct_str = f"{int(metric.get('percent', 0))}%"
+        draw.text((556 - draw.textlength(pct_str, font=f_semi), y0 + 26), pct_str,
+                  font=f_semi, fill=0)
+        y0 += 56
+
+    # ---------- Player (base, largura total; sem título) ----------
+    card(draw, (24, 576, 576, 776))
+    media = get_media_info()
+    art_url = resolve_art_url(media, data)
+    draw_cover(img, draw, art_url, (44, 596, 174, 726))
+    if media and (media.get("title") or media.get("artist")):
+        tx, tw = 192, 360
+        lines = wrap_text(draw, media.get("title", ""), f_player_title, tw, max_lines=3)
+        artist_lines = wrap_text(draw, media.get("artist", ""), f_player_artist,
+                                 tw, max_lines=2)
+        block_h = len(lines) * 26 + (6 + len(artist_lines) * 22 if artist_lines else 0)
+        ty = 596 + max(0, (130 - block_h) // 2)
+        for ln in lines:
+            draw.text((tx, ty), ln, font=f_player_title, fill=0)
+            ty += 26
+        ty += 6
+        for ln in artist_lines:
+            draw.text((tx, ty), ln, font=f_player_artist, fill=0)
+            ty += 22
+    elif media and media.get("error"):
+        draw.text((192, 650), "No player", font=f_reg, fill=0)
+    else:
+        draw.text((192, 650), "Nothing playing", font=f_reg, fill=0)
+
+    img.save(TEMP_IMG)
+
+
 # ============================================================
 # Envio para o Kindle
 # ============================================================
@@ -569,8 +774,11 @@ def run_cmd(cmd, timeout=30):
 
 
 def send_to_kindle():
-    """Rotaciona a imagem, envia via SCP e redesenha a tela do Kindle."""
-    rotated_img = Image.open(TEMP_IMG).rotate(90, expand=True)
+    """Rotaciona a imagem conforme a orientação, envia e redesenha o Kindle."""
+    angle = ORIENTATION_ROTATION.get(get_orientation(), 90)
+    rotated_img = Image.open(TEMP_IMG)
+    if angle:
+        rotated_img = rotated_img.rotate(angle, expand=True)
     rotated_img.save(TEMP_IMG_ROTATED)
 
     code, _, err = run_cmd(
@@ -628,12 +836,14 @@ def draw_interface():
     print(f" Status: {status}")
     print(f" Última atualização: {last_update}")
     print(f" Atualizações no Kindle: {loop_count}")
+    print(f" Orientação: {orientation_label(get_orientation())}")
     print(f" IP do Kindle: {KINDLE_IP}")
     print(f" Último erro: {last_error or 'nenhum'}")
     print("-" * 50)
     print(" Controles:")
     print(" [P] Pausar / Retomar atualização")
     print(" [R] Atualizar agora (sob demanda)")
+    print(" [J] Rotacionar a tela do Kindle")
     print(" [Q] Sair do programa")
     print("=" * 50)
 
@@ -661,7 +871,7 @@ def main():
             return 1
         print(
             f"[{datetime.datetime.now().strftime('%H:%M:%S')}] "
-            "Painel horizontal atualizado!"
+            f"Painel atualizado! Modo: {orientation_label(get_orientation())}"
         )
         return 0
 
@@ -677,7 +887,8 @@ def main():
                 update_once()
                 if not last_error:
                     print(
-                        f"[{last_update}] Painel horizontal atualizado!"
+                        f"[{last_update}] Painel atualizado! "
+                        f"Modo: {orientation_label(get_orientation())}"
                     )
                 draw_interface()  # Mostra o resultado do ciclo
             for _ in range(max(1, args.interval * 2)):
@@ -694,6 +905,16 @@ def main():
                     # Pausado: atualiza sob demanda sem retomar o loop
                     update_once()
                     draw_interface()
+                if key == "j":
+                    cycle_orientation()
+                    draw_interface()
+                    if is_paused:
+                        # Pausado: aplica na hora, sem retomar o loop
+                        update_once()
+                        draw_interface()
+                    else:
+                        # Deixa o loop externo redesenhar já com o novo modo
+                        break
     except KeyboardInterrupt:
         print("\nInterrompido pelo usuário. Saindo...")
         return 0
