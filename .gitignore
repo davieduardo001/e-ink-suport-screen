@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Artefatos gerados pelo dashboard
+*.png
+
+# Sistema / editor
+.DS_Store
+*.swp
